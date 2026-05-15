@@ -239,12 +239,14 @@ class CapeOptionsBuilder:
         row_num += 1 # Increment row_num for the next set of controls
         ttk.Label(bp_row_frame, text="Action:").grid(row=row_num, column=0, sticky="w", pady=1, padx=(0, 8))
         action_options = [
-            "", "skip", "ret", "jmp", "scan", "dump", "dumpsize", "string", "goto",
-            "wret", "setdst", "seteax", "setedx", "setdump", "hooks", "setsignflag",
-            "clearcarryflag", "setzeroflag", "unwind", "sleep", "dumpstrings", "step2oep",
-            "seteax", "setebx", "setecx", "setedx", "setesi", "setedi", "setebp", "setesp",
-            "setrax", "setrbx", "setrcx", "setrdx", "setrsi", "setrdi", "setrbp", "setrsp",
-            "setr8", "setr9", "setr10", "setr11", "setr12", "setr13", "setr14", "setr15"
+            "", "seteax", "setebx", "setecx", "setedx", "setesi", "setedi", "setptr",
+            "setsrc", "setdst", "clearzeroflag", "setzeroflag", "flipzeroflag",
+            "clearsignflag", "setsignflag", "flipsignflag", "clearcarryflag",
+            "setcarryflag", "flipcarryflag", "jmp", "count", "skip", "nop", "wret",
+            "goto", "call", "push", "pop", "ret", "unwind", "stop", "step2oep",
+            "sleep", "exit", "hooks", "hook-watch", "setbp0", "setbp1", "setbp2",
+            "setbp3", "dumpimage", "dumpimage", "dumpsize", "setdump:", "dump", "dump",
+            "dumpstrings", "dumpstack", "guard", "scan", "print", "string", "custom"
         ]
         action_dropdown = ttk.Combobox(bp_row_frame, textvariable=bp_vars["action_var"], values=action_options, state="readonly", width=15)
         action_dropdown.grid(row=row_num, column=1, sticky="ew", pady=1, padx=(0, 8))
