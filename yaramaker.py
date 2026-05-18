@@ -242,11 +242,11 @@ class CapeOptionsBuilder:
             "", "seteax", "setebx", "setecx", "setedx", "setesi", "setedi", "setptr",
             "setsrc", "setdst", "clearzeroflag", "setzeroflag", "flipzeroflag",
             "clearsignflag", "setsignflag", "flipsignflag", "clearcarryflag",
-            "setcarryflag", "flipcarryflag", "jmp", "count", "skip", "nop", "wret",
+            "setcarryflag", "flipcarryflag", "jmp", "skip", "nop", "wret",
             "goto", "call", "push", "pop", "ret", "unwind", "stop", "step2oep",
             "sleep", "exit", "hooks", "hook-watch", "setbp0", "setbp1", "setbp2",
-            "setbp3", "dumpimage", "dumpimage", "dumpsize", "setdump:", "dump", "dump",
-            "dumpstrings", "dumpstack", "guard", "scan", "print", "string", "custom"
+            "setbp3", "dumpimage", "dumpsize", "setdump:", "dump", "dumpstrings",
+            "dumpstack", "guard", "scan", "print", "string", "custom"
         ]
         action_dropdown = ttk.Combobox(bp_row_frame, textvariable=bp_vars["action_var"], values=action_options, state="readonly", width=15)
         action_dropdown.grid(row=row_num, column=1, sticky="ew", pady=1, padx=(0, 8))
