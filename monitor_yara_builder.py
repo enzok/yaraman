@@ -35,7 +35,15 @@ REGISTERS = [
     "rbx",
     "ebx",
     "rsi",
+    "esi",
+    "rdi",
     "edi",
+    "rsp",
+    "esp",
+    "rbp",
+    "ebp",
+    "rip",
+    "eip",
     "r8",
     "r9",
     "r10",
@@ -52,6 +60,7 @@ ACTIONS = [
     "dumpimage",
     "dump",
     "dumpsize",
+    "setdump",
     "goto",
     "jmp",
     "ret",
@@ -99,10 +108,26 @@ ACTIONS = [
     "SetBp3",
 ]
 
+ACTION_KEYWORDS = ["src", "dst", "&src", "&dst"]
+
+DUMPIMAGE_OPTIONS = [
+    "",
+    "0x400000",
+    REGISTERS,
+    ACTION_KEYWORDS,
+    "kernel32:VirtualAlloc",
+]
+
 # Actions requiring parameter configurations
 ACTIONS_WITH_PARAM = {
     "dump": ("Register/Pattern/Size:", REGISTERS, "normal"),
+    "dumpimage": (
+        "Target Address/Register/Keyword/API Pointer (Optional):",
+        DUMPIMAGE_OPTIONS,
+        "normal",
+    ),
     "dumpsize": ("Register/Size:", REGISTERS, "normal"),
+    "setdump": ("Register/Size:", REGISTERS, "normal"),
     "goto": ("Address/Symbol:", ["ep", "zero"], "normal"),
     "jmp": ("Address/Symbol:", ["ep", "zero"], "normal"),
     "wret": ("Value/Register:", REGISTERS, "normal"),
@@ -418,7 +443,19 @@ def import_yara_file(file_content: str):
                 full_val = re.sub(r"\s+", " ", full_val)
                 if current_rule is not None:
                     current_rule["strings"].append(
-                        (accumulating_hex_name, full_val, True, False, False)
+                        (
+                            accumulating_hex_name,
+                            full_val,
+                            True,
+                            False,
+                            False,
+                            False,
+                            False,
+                            False,
+                            False,
+                            False,
+                            False,
+                        )
                     )
                 accumulating_hex_name = None
                 accumulating_hex_val = []
@@ -433,6 +470,7 @@ def import_yara_file(file_content: str):
                 "description": "",
                 "hash": "",
                 "strings": [],
+                "condition": [],
                 "global_options": {
                     "clear": False,
                     "count": "0",
@@ -510,7 +548,19 @@ def import_yara_file(file_content: str):
                     if "}" in str_rest:
                         # Single-line hex pattern
                         current_rule["strings"].append(
-                            (str_name, str_rest, True, False, False)
+                            (
+                                str_name,
+                                str_rest,
+                                True,
+                                False,
+                                False,
+                                False,
+                                False,
+                                False,
+                                False,
+                                False,
+                                False,
+                            )
                         )
                     else:
                         # Multi-line hex pattern starts
@@ -523,20 +573,73 @@ def import_yara_file(file_content: str):
                         if str_val_m:
                             val = str_val_m.group(1)
                             modifiers_str = str_val_m.group(2)
-                            ascii_val = "ascii" in modifiers_str
-                            wide_val = "wide" in modifiers_str
+                            mods = modifiers_str.strip().split()
+                            ascii_val = "ascii" in mods
+                            wide_val = "wide" in mods
+                            nocase_val = "nocase" in mods
+                            fullword_val = "fullword" in mods
+                            private_val = "private" in mods
+                            xor_val = "xor" in mods or any(
+                                m.startswith("xor(") for m in mods
+                            )
+                            base64_val = "base64" in mods or any(
+                                m.startswith("base64(") for m in mods
+                            )
+                            base64wide_val = "base64wide" in mods or any(
+                                m.startswith("base64wide(") for m in mods
+                            )
                         else:
                             val = str_rest
                             ascii_val = False
                             wide_val = False
+                            nocase_val = False
+                            fullword_val = False
+                            private_val = False
+                            xor_val = False
+                            base64_val = False
+                            base64wide_val = False
                     else:
                         val = str_rest
                         ascii_val = False
                         wide_val = False
+                        nocase_val = False
+                        fullword_val = False
+                        private_val = False
+                        xor_val = False
+                        base64_val = False
+                        base64wide_val = False
 
                     current_rule["strings"].append(
-                        (str_name, val, is_bytes, ascii_val, wide_val)
+                        (
+                            str_name,
+                            val,
+                            is_bytes,
+                            ascii_val,
+                            wide_val,
+                            nocase_val,
+                            fullword_val,
+                            private_val,
+                            xor_val,
+                            base64_val,
+                            base64wide_val,
+                        )
                     )
+        elif state == "CONDITION":
+            if "}" in line:
+                idx = line.rfind("}")
+                line_val = line[:idx].strip()
+                if line_val:
+                    current_rule["condition"].append(line_val)
+                state = "OUTSIDE"
+                current_rule = None
+            else:
+                current_rule["condition"].append(line)
+
+    for r in rules:
+        if isinstance(r.get("condition"), list):
+            r["condition"] = "\n".join(r["condition"]).strip()
+        if not r.get("condition"):
+            r["condition"] = "all of them"
 
     return rules
 
@@ -749,6 +852,7 @@ class CapeYaraBuilderApp(tk.Tk):
         col2.pack(fill=tk.BOTH, side=tk.LEFT, expand=True)
         self.build_strings_panel(col2)
         self.build_byte_explorer_panel(col2)
+        self.build_condition_panel(col2)
         self.build_preview_panel(col2)
 
         # Bottom pane: Warnings & Info Console
@@ -966,24 +1070,32 @@ class CapeYaraBuilderApp(tk.Tk):
             relief="solid",
             bd=1,
         )
-        self.strings_listbox.pack(fill=tk.X, side=tk.LEFT, expand=True)
+        self.strings_listbox.pack(fill=tk.X, side=tk.TOP, expand=True)
         self.strings_listbox.bind("<<ListboxSelect>>", self.on_string_select)
 
         btn_frame = ttk.Frame(list_frame)
-        btn_frame.pack(side=tk.RIGHT, fill=tk.Y, padx=5)
+        btn_frame.pack(fill=tk.X, side=tk.TOP, pady=(4, 0))
 
         add_text_btn = ttk.Button(
             btn_frame, text="+ Text", width=8, command=self.add_text_string
         )
-        add_text_btn.pack(side=tk.TOP, pady=1)
+        add_text_btn.pack(side=tk.LEFT, padx=2)
 
         add_bytes_btn = ttk.Button(
             btn_frame, text="+ Bytes", width=8, command=self.add_bytes_pattern
         )
-        add_bytes_btn.pack(side=tk.TOP, pady=1)
+        add_bytes_btn.pack(side=tk.LEFT, padx=2)
 
-        del_btn = ttk.Button(btn_frame, text="Del", width=8, command=self.delete_string)
-        del_btn.pack(side=tk.TOP, pady=2)
+        up_btn = ttk.Button(btn_frame, text="▲", width=4, command=self.move_string_up)
+        up_btn.pack(side=tk.LEFT, padx=2)
+
+        down_btn = ttk.Button(
+            btn_frame, text="▼", width=4, command=self.move_string_down
+        )
+        down_btn.pack(side=tk.LEFT, padx=2)
+
+        del_btn = ttk.Button(btn_frame, text="✕", width=4, command=self.delete_string)
+        del_btn.pack(side=tk.LEFT, padx=2)
 
         edit_frame = ttk.Frame(frame, padding=5)
         edit_frame.pack(fill=tk.X, side=tk.TOP, pady=5)
@@ -1041,6 +1153,7 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         self.str_bytes_text.grid(row=2, column=1, sticky=tk.EW, padx=5, pady=2)
         self.str_bytes_text.bind("<KeyRelease>", self.on_string_edit)
+        self.str_bytes_text.bind("<FocusOut>", self.on_bytes_focus_out)
 
         # Row 3: modifiers
         ttk.Label(edit_frame, text="Modifiers:", foreground=FG_SECONDARY).grid(
@@ -1051,6 +1164,12 @@ class CapeYaraBuilderApp(tk.Tk):
 
         self.str_ascii_var = tk.BooleanVar(value=False)
         self.str_wide_var = tk.BooleanVar(value=False)
+        self.str_nocase_var = tk.BooleanVar(value=False)
+        self.str_fullword_var = tk.BooleanVar(value=False)
+        self.str_private_var = tk.BooleanVar(value=False)
+        self.str_xor_var = tk.BooleanVar(value=False)
+        self.str_base64_var = tk.BooleanVar(value=False)
+        self.str_base64wide_var = tk.BooleanVar(value=False)
 
         self.ascii_cb = ttk.Checkbutton(
             mod_frame,
@@ -1068,6 +1187,54 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         self.wide_cb.pack(side=tk.LEFT, padx=5)
 
+        self.nocase_cb = ttk.Checkbutton(
+            mod_frame,
+            text="nocase",
+            variable=self.str_nocase_var,
+            command=self.on_string_edit,
+        )
+        self.nocase_cb.pack(side=tk.LEFT, padx=5)
+
+        self.fullword_cb = ttk.Checkbutton(
+            mod_frame,
+            text="fullword",
+            variable=self.str_fullword_var,
+            command=self.on_string_edit,
+        )
+        self.fullword_cb.pack(side=tk.LEFT, padx=5)
+
+        self.private_cb = ttk.Checkbutton(
+            mod_frame,
+            text="private",
+            variable=self.str_private_var,
+            command=self.on_string_edit,
+        )
+        self.private_cb.pack(side=tk.LEFT, padx=5)
+
+        self.xor_cb = ttk.Checkbutton(
+            mod_frame,
+            text="xor",
+            variable=self.str_xor_var,
+            command=self.on_string_edit,
+        )
+        self.xor_cb.pack(side=tk.LEFT, padx=5)
+
+        self.base64_cb = ttk.Checkbutton(
+            mod_frame,
+            text="base64",
+            variable=self.str_base64_var,
+            command=self.on_string_edit,
+        )
+        self.base64_cb.pack(side=tk.LEFT, padx=5)
+
+        self.base64wide_cb = ttk.Checkbutton(
+            mod_frame,
+            text="base64wide",
+            variable=self.str_base64wide_var,
+            command=self.on_string_edit,
+        )
+        self.base64wide_cb.pack(side=tk.LEFT, padx=5)
+
         edit_frame.columnconfigure(1, weight=1)
 
     def build_preview_panel(self, parent):
@@ -1076,8 +1243,36 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         frame.pack(fill=tk.BOTH, expand=True, side=tk.TOP, pady=5)
 
+        preview_container = ttk.Frame(frame)
+        preview_container.pack(fill=tk.BOTH, expand=True, side=tk.TOP)
+
+        self.preview_scrollbar = ttk.Scrollbar(preview_container, orient="vertical")
+        self.preview_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.preview_linenos = tk.Text(
+            preview_container,
+            width=4,
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            insertbackground=BG_CARD,
+            font=FONT_CODE,
+            relief="solid",
+            bd=1,
+            wrap=tk.NONE,
+            state=tk.DISABLED,
+        )
+        self.preview_linenos.pack(side=tk.LEFT, fill=tk.Y)
+        self.preview_linenos.configure(highlightthickness=0, selectbackground=BG_CARD)
+        self.preview_linenos.tag_configure("right", justify="right")
+        self.preview_linenos.bind(
+            "<MouseWheel>",
+            lambda e: self.preview_text.yview_scroll(
+                int(-1 * (e.delta / 120)), "units"
+            ),
+        )
+
         self.preview_text = tk.Text(
-            frame,
+            preview_container,
             bg=BG_INPUT,
             fg=FG_PRIMARY,
             insertbackground=FG_PRIMARY,
@@ -1086,11 +1281,18 @@ class CapeYaraBuilderApp(tk.Tk):
             bd=1,
             wrap=tk.NONE,
         )
-        self.preview_text.pack(fill=tk.BOTH, expand=True, side=tk.TOP)
+        self.preview_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.preview_text.tag_config(
+            "active_rule_hl", background="#2b1414", foreground=ACCENT_RED
+        )
+
+        self.preview_text.configure(yscrollcommand=self.on_preview_scroll)
+        self.preview_scrollbar.configure(command=self.sync_scroll)
 
         self.preview_text.bind("<<Paste>>", self.on_preview_paste)
         self.preview_text.bind("<Control-v>", self.on_preview_paste)
         self.preview_text.bind("<Control-V>", self.on_preview_paste)
+        self.preview_text.bind("<KeyRelease>", lambda e: self.update_line_numbers())
 
         btn_frame = ttk.Frame(frame, padding=5)
         btn_frame.pack(fill=tk.X, side=tk.TOP)
@@ -1372,6 +1574,29 @@ class CapeYaraBuilderApp(tk.Tk):
         self.canvas_grid.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, pady=5)
         grid_scroll.pack(side=tk.RIGHT, fill=tk.Y, pady=5)
 
+    def build_condition_panel(self, parent):
+        frame = ttk.LabelFrame(parent, text="YARA Condition", padding=10)
+        frame.pack(fill=tk.X, side=tk.TOP, pady=5)
+
+        self.condition_text = tk.Text(
+            frame,
+            height=3,
+            bg=BG_INPUT,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            font=FONT_CODE,
+            relief="solid",
+            bd=1,
+        )
+        self.condition_text.pack(fill=tk.X, expand=True)
+        self.condition_text.bind("<KeyRelease>", self.on_condition_edit)
+
+    def on_condition_edit(self, event=None):
+        if self.rules:
+            rule = self.rules[self.selected_rule_idx]
+            rule["condition"] = self.condition_text.get("1.0", tk.END).strip()
+        self.trigger_update()
+
     # ---------------------------------------------------------------------------
     # Action Parameter Visibility logic
     # ---------------------------------------------------------------------------
@@ -1438,6 +1663,7 @@ class CapeYaraBuilderApp(tk.Tk):
             "description": "",
             "hash": "",
             "strings": [],
+            "condition": "all of them",
             "global_options": {
                 "clear": False,
                 "count": "0",
@@ -1492,6 +1718,7 @@ class CapeYaraBuilderApp(tk.Tk):
             "description": curr["description"],
             "hash": curr["hash"],
             "strings": list(curr["strings"]),
+            "condition": curr.get("condition", "all of them"),
             "global_options": dict(curr["global_options"]),
             "breakpoints": [dict(bp) for bp in curr["breakpoints"]],
         }
@@ -1584,6 +1811,8 @@ class CapeYaraBuilderApp(tk.Tk):
                 }
             )
 
+        rule["condition"] = self.condition_text.get("1.0", tk.END).strip()
+
     def load_rule_state(self, idx):
         """Populates UI widgets from the chosen rule dictionary."""
         if idx >= len(self.rules):
@@ -1611,20 +1840,65 @@ class CapeYaraBuilderApp(tk.Tk):
         self.meta_desc.set(rule["description"])
         self.meta_hash.set(rule["hash"])
 
+        # Load Condition
+        condition_val = rule.get("condition", "all of them")
+        self.condition_text.delete("1.0", tk.END)
+        self.condition_text.insert("1.0", condition_val)
+
         # Load and Migrate Strings
         migrated_strings = []
         for item in rule["strings"]:
             name = item[0]
             val = item[1]
-            if len(item) == 5:
-                is_bytes, ascii_val, wide_val = item[2], item[3], item[4]
+            is_bytes = False
+            ascii_val, wide_val, nocase_val, fullword_val, private_val = (
+                False,
+                False,
+                False,
+                False,
+                False,
+            )
+            xor_val, base64_val, base64wide_val = False, False, False
+
+            if len(item) >= 11:
+                (
+                    is_bytes,
+                    ascii_val,
+                    wide_val,
+                    nocase_val,
+                    fullword_val,
+                    private_val,
+                    xor_val,
+                    base64_val,
+                    base64wide_val,
+                ) = item[2:11]
+            elif len(item) == 8:
+                is_bytes, ascii_val, wide_val, nocase_val, fullword_val, private_val = (
+                    item[2:8]
+                )
+            elif len(item) == 5:
+                is_bytes, ascii_val, wide_val = item[2:5]
             elif len(item) == 4:
                 is_bytes = val.strip().startswith("{") and val.strip().endswith("}")
-                ascii_val, wide_val = item[2], item[3]
+                ascii_val, wide_val = item[2:4]
             else:
                 is_bytes = val.strip().startswith("{") and val.strip().endswith("}")
-                ascii_val, wide_val = False, False
-            migrated_strings.append((name, val, is_bytes, ascii_val, wide_val))
+
+            migrated_strings.append(
+                (
+                    name,
+                    val,
+                    is_bytes,
+                    ascii_val,
+                    wide_val,
+                    nocase_val,
+                    fullword_val,
+                    private_val,
+                    xor_val,
+                    base64_val,
+                    base64wide_val,
+                )
+            )
 
         self.strings = migrated_strings
         self.strings_listbox.delete(0, tk.END)
@@ -1635,19 +1909,44 @@ class CapeYaraBuilderApp(tk.Tk):
             self.strings_listbox.select_set(0)
             self.selected_string_idx = 0
             item = self.strings[0]
-            name, val, is_bytes, ascii_val, wide_val = item
+            (
+                name,
+                val,
+                is_bytes,
+                ascii_val,
+                wide_val,
+                nocase_val,
+                fullword_val,
+                private_val,
+                xor_val,
+                base64_val,
+                base64wide_val,
+            ) = item
 
-            self.str_name_var.set(name)
+            self.str_name_var.set(name.lstrip("$"))
             if is_bytes:
                 self.str_text_var.set("")
                 self.str_text_entry.configure(state=tk.DISABLED)
                 self.set_bytes_text_state(tk.NORMAL)
                 self.str_bytes_text.delete("1.0", tk.END)
-                self.str_bytes_text.insert("1.0", val)
+                clean_val = val.strip().lstrip("{").rstrip("}").strip()
+                self.str_bytes_text.insert("1.0", clean_val)
                 self.str_ascii_var.set(False)
                 self.str_wide_var.set(False)
+                self.str_nocase_var.set(False)
+                self.str_fullword_var.set(False)
+                self.str_private_var.set(False)
+                self.str_xor_var.set(False)
+                self.str_base64_var.set(False)
+                self.str_base64wide_var.set(False)
                 self.ascii_cb.configure(state=tk.DISABLED)
                 self.wide_cb.configure(state=tk.DISABLED)
+                self.nocase_cb.configure(state=tk.DISABLED)
+                self.fullword_cb.configure(state=tk.DISABLED)
+                self.private_cb.configure(state=tk.DISABLED)
+                self.xor_cb.configure(state=tk.DISABLED)
+                self.base64_cb.configure(state=tk.DISABLED)
+                self.base64wide_cb.configure(state=tk.DISABLED)
             else:
                 self.str_text_var.set(val)
                 self.str_text_entry.configure(state=tk.NORMAL)
@@ -1655,8 +1954,20 @@ class CapeYaraBuilderApp(tk.Tk):
                 self.set_bytes_text_state(tk.DISABLED)
                 self.str_ascii_var.set(ascii_val)
                 self.str_wide_var.set(wide_val)
+                self.str_nocase_var.set(nocase_val)
+                self.str_fullword_var.set(fullword_val)
+                self.str_private_var.set(private_val)
+                self.str_xor_var.set(xor_val)
+                self.str_base64_var.set(base64_val)
+                self.str_base64wide_var.set(base64wide_val)
                 self.ascii_cb.configure(state=tk.NORMAL)
                 self.wide_cb.configure(state=tk.NORMAL)
+                self.nocase_cb.configure(state=tk.NORMAL)
+                self.fullword_cb.configure(state=tk.NORMAL)
+                self.private_cb.configure(state=tk.NORMAL)
+                self.xor_cb.configure(state=tk.NORMAL)
+                self.base64_cb.configure(state=tk.NORMAL)
+                self.base64wide_cb.configure(state=tk.NORMAL)
         else:
             self.selected_string_idx = 0
             self.str_name_var.set("")
@@ -1666,8 +1977,20 @@ class CapeYaraBuilderApp(tk.Tk):
             self.set_bytes_text_state(tk.DISABLED)
             self.str_ascii_var.set(False)
             self.str_wide_var.set(False)
+            self.str_nocase_var.set(False)
+            self.str_fullword_var.set(False)
+            self.str_private_var.set(False)
+            self.str_xor_var.set(False)
+            self.str_base64_var.set(False)
+            self.str_base64wide_var.set(False)
             self.ascii_cb.configure(state=tk.DISABLED)
             self.wide_cb.configure(state=tk.DISABLED)
+            self.nocase_cb.configure(state=tk.DISABLED)
+            self.fullword_cb.configure(state=tk.DISABLED)
+            self.private_cb.configure(state=tk.DISABLED)
+            self.xor_cb.configure(state=tk.DISABLED)
+            self.base64_cb.configure(state=tk.DISABLED)
+            self.base64wide_cb.configure(state=tk.DISABLED)
 
         # Load Options
         opts = rule["global_options"]
@@ -1709,6 +2032,46 @@ class CapeYaraBuilderApp(tk.Tk):
 
         self.rebuild_byte_explorer()
         self.trigger_update()
+        self.scroll_to_active_rule_in_preview()
+
+    def scroll_to_active_rule_in_preview(self):
+        if not self.rules or self.selected_rule_idx >= len(self.rules):
+            return
+
+        rule_name = self.rules[self.selected_rule_idx]["name"]
+        search_pattern = f"rule {rule_name}"
+
+        # Clear previous selection highlight tag
+        self.preview_text.tag_remove("active_rule_hl", "1.0", tk.END)
+
+        pos = self.preview_text.search(search_pattern, "1.0", tk.END)
+        if pos:
+            self.preview_text.see(pos)
+            line_end = f"{pos} lineend"
+            self.preview_text.tag_add("active_rule_hl", pos, line_end)
+
+    def sync_scroll(self, *args):
+        self.preview_text.yview(*args)
+        self.preview_linenos.yview(*args)
+
+    def on_preview_scroll(self, *args):
+        self.preview_scrollbar.set(*args)
+        self.preview_linenos.yview_moveto(args[0])
+
+    def update_line_numbers(self):
+        self.preview_linenos.config(state=tk.NORMAL)
+        self.preview_linenos.delete("1.0", tk.END)
+
+        content = self.preview_text.get("1.0", "end-1c")
+        num_lines = len(content.splitlines()) if content else 1
+
+        linenos_str = "\n".join(str(i) for i in range(1, num_lines + 1))
+
+        self.preview_linenos.insert("1.0", linenos_str, "right")
+        self.preview_linenos.config(state=tk.DISABLED)
+
+        first, last = self.preview_text.yview()
+        self.preview_linenos.yview_moveto(first)
 
     # ---------------------------------------------------------------------------
     # String Editor Handlers
@@ -1729,16 +2092,41 @@ class CapeYaraBuilderApp(tk.Tk):
 
             name = item[0]
             val = item[1]
-            if len(item) == 5:
-                is_bytes, ascii_val, wide_val = item[2], item[3], item[4]
+            is_bytes = False
+            ascii_val, wide_val, nocase_val, fullword_val, private_val = (
+                False,
+                False,
+                False,
+                False,
+                False,
+            )
+            xor_val, base64_val, base64wide_val = False, False, False
+
+            if len(item) >= 11:
+                (
+                    is_bytes,
+                    ascii_val,
+                    wide_val,
+                    nocase_val,
+                    fullword_val,
+                    private_val,
+                    xor_val,
+                    base64_val,
+                    base64wide_val,
+                ) = item[2:11]
+            elif len(item) == 8:
+                is_bytes, ascii_val, wide_val, nocase_val, fullword_val, private_val = (
+                    item[2:8]
+                )
+            elif len(item) == 5:
+                is_bytes, ascii_val, wide_val = item[2:5]
             elif len(item) == 4:
                 is_bytes = val.strip().startswith("{") and val.strip().endswith("}")
-                ascii_val, wide_val = item[2], item[3]
+                ascii_val, wide_val = item[2:4]
             else:
                 is_bytes = val.strip().startswith("{") and val.strip().endswith("}")
-                ascii_val, wide_val = False, False
 
-            self.str_name_var.set(name)
+            self.str_name_var.set(name.lstrip("$"))
 
             if is_bytes:
                 self.str_text_var.set("")
@@ -1746,12 +2134,25 @@ class CapeYaraBuilderApp(tk.Tk):
 
                 self.set_bytes_text_state(tk.NORMAL)
                 self.str_bytes_text.delete("1.0", tk.END)
-                self.str_bytes_text.insert("1.0", val)
+                clean_val = val.strip().lstrip("{").rstrip("}").strip()
+                self.str_bytes_text.insert("1.0", clean_val)
 
                 self.str_ascii_var.set(False)
                 self.str_wide_var.set(False)
+                self.str_nocase_var.set(False)
+                self.str_fullword_var.set(False)
+                self.str_private_var.set(False)
+                self.str_xor_var.set(False)
+                self.str_base64_var.set(False)
+                self.str_base64wide_var.set(False)
                 self.ascii_cb.configure(state=tk.DISABLED)
                 self.wide_cb.configure(state=tk.DISABLED)
+                self.nocase_cb.configure(state=tk.DISABLED)
+                self.fullword_cb.configure(state=tk.DISABLED)
+                self.private_cb.configure(state=tk.DISABLED)
+                self.xor_cb.configure(state=tk.DISABLED)
+                self.base64_cb.configure(state=tk.DISABLED)
+                self.base64wide_cb.configure(state=tk.DISABLED)
             else:
                 self.str_text_var.set(val)
                 self.str_text_entry.configure(state=tk.NORMAL)
@@ -1761,8 +2162,20 @@ class CapeYaraBuilderApp(tk.Tk):
 
                 self.str_ascii_var.set(ascii_val)
                 self.str_wide_var.set(wide_val)
+                self.str_nocase_var.set(nocase_val)
+                self.str_fullword_var.set(fullword_val)
+                self.str_private_var.set(private_val)
+                self.str_xor_var.set(xor_val)
+                self.str_base64_var.set(base64_val)
+                self.str_base64wide_var.set(base64wide_val)
                 self.ascii_cb.configure(state=tk.NORMAL)
                 self.wide_cb.configure(state=tk.NORMAL)
+                self.nocase_cb.configure(state=tk.NORMAL)
+                self.fullword_cb.configure(state=tk.NORMAL)
+                self.private_cb.configure(state=tk.NORMAL)
+                self.xor_cb.configure(state=tk.NORMAL)
+                self.base64_cb.configure(state=tk.NORMAL)
+                self.base64wide_cb.configure(state=tk.NORMAL)
 
             self.rebuild_byte_explorer()
 
@@ -1770,21 +2183,52 @@ class CapeYaraBuilderApp(tk.Tk):
         if not self.strings or self.selected_string_idx >= len(self.strings):
             return
 
-        name = self.str_name_var.get().strip()
+        raw_name = self.str_name_var.get().replace("$", "").strip()
+        if "$" in self.str_name_var.get():
+            cursor_pos = self.str_name_entry.index(tk.INSERT)
+            dollars_before = self.str_name_var.get()[:cursor_pos].count("$")
+            self.str_name_var.set(raw_name)
+            self.str_name_entry.icursor(max(0, cursor_pos - dollars_before))
+
+        name = f"${raw_name}" if raw_name else ""
         item = self.strings[self.selected_string_idx]
 
-        if len(item) == 5:
+        if len(item) >= 5:
             is_bytes = item[2]
         else:
             is_bytes = item[1].strip().startswith("{") and item[1].strip().endswith("}")
 
         if is_bytes:
-            val = self.str_bytes_text.get("1.0", tk.END).strip()
+            raw_bytes = (
+                self.str_bytes_text.get("1.0", tk.END)
+                .strip()
+                .replace("{", "")
+                .replace("}", "")
+                .strip()
+            )
+            current_text = self.str_bytes_text.get("1.0", tk.END).strip()
+            if "{" in current_text or "}" in current_text:
+                cursor_idx = self.str_bytes_text.index(tk.INSERT)
+                self.str_bytes_text.delete("1.0", tk.END)
+                self.str_bytes_text.insert("1.0", raw_bytes)
+                try:
+                    self.str_bytes_text.mark_set(tk.INSERT, cursor_idx)
+                except Exception:
+                    pass
+            val = f"{{{raw_bytes}}}"
             ascii_val, wide_val = False, False
+            nocase_val, fullword_val, private_val = False, False, False
+            xor_val, base64_val, base64wide_val = False, False, False
         else:
             val = self.str_text_var.get().strip()
             ascii_val = self.str_ascii_var.get()
             wide_val = self.str_wide_var.get()
+            nocase_val = self.str_nocase_var.get()
+            fullword_val = self.str_fullword_var.get()
+            private_val = self.str_private_var.get()
+            xor_val = self.str_xor_var.get()
+            base64_val = self.str_base64_var.get()
+            base64wide_val = self.str_base64wide_var.get()
 
         self.strings[self.selected_string_idx] = (
             name,
@@ -1792,6 +2236,12 @@ class CapeYaraBuilderApp(tk.Tk):
             is_bytes,
             ascii_val,
             wide_val,
+            nocase_val,
+            fullword_val,
+            private_val,
+            xor_val,
+            base64_val,
+            base64wide_val,
         )
 
         self.strings_listbox.delete(self.selected_string_idx)
@@ -1811,16 +2261,62 @@ class CapeYaraBuilderApp(tk.Tk):
         self.rebuild_byte_explorer()
         self.trigger_update()
 
+    def on_bytes_focus_out(self, event=None):
+        if not self.strings or self.selected_string_idx >= len(self.strings):
+            return
+
+        item = self.strings[self.selected_string_idx]
+        if len(item) == 5:
+            is_bytes = item[2]
+        else:
+            is_bytes = item[1].strip().startswith("{") and item[1].strip().endswith("}")
+
+        if is_bytes:
+            val = self.str_bytes_text.get("1.0", tk.END).strip()
+            clean = val.replace("{", "").replace("}", "").strip()
+            if val != clean:
+                self.str_bytes_text.delete("1.0", tk.END)
+                self.str_bytes_text.insert("1.0", clean)
+                self.on_string_edit()
+
     def add_text_string(self):
         new_name = f"$str_{len(self.strings) + 1}"
         new_val = "default_text"
-        self.strings.append((new_name, new_val, False, True, False))
+        self.strings.append(
+            (
+                new_name,
+                new_val,
+                False,
+                True,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+            )
+        )
         self.sync_strings_listbox_and_select_last()
 
     def add_bytes_pattern(self):
         new_name = f"$pat_{len(self.strings) + 1}"
-        new_val = "{ 90 90 90 90 }"
-        self.strings.append((new_name, new_val, True, False, False))
+        new_val = "{90 90 90 90}"
+        self.strings.append(
+            (
+                new_name,
+                new_val,
+                True,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+            )
+        )
         self.sync_strings_listbox_and_select_last()
 
     def sync_strings_listbox_and_select_last(self):
@@ -1853,8 +2349,20 @@ class CapeYaraBuilderApp(tk.Tk):
                 self.set_bytes_text_state(tk.DISABLED)
                 self.str_ascii_var.set(False)
                 self.str_wide_var.set(False)
+                self.str_nocase_var.set(False)
+                self.str_fullword_var.set(False)
+                self.str_private_var.set(False)
+                self.str_xor_var.set(False)
+                self.str_base64_var.set(False)
+                self.str_base64wide_var.set(False)
                 self.ascii_cb.configure(state=tk.DISABLED)
                 self.wide_cb.configure(state=tk.DISABLED)
+                self.nocase_cb.configure(state=tk.DISABLED)
+                self.fullword_cb.configure(state=tk.DISABLED)
+                self.private_cb.configure(state=tk.DISABLED)
+                self.xor_cb.configure(state=tk.DISABLED)
+                self.base64_cb.configure(state=tk.DISABLED)
+                self.base64wide_cb.configure(state=tk.DISABLED)
 
             string_names = [s[0] for s in self.strings]
             for config in self.bp_configs:
@@ -1868,6 +2376,59 @@ class CapeYaraBuilderApp(tk.Tk):
 
             self.rebuild_byte_explorer()
             self.trigger_update()
+
+    def move_string_up(self):
+        selection = self.strings_listbox.curselection()
+        if not selection:
+            return
+        idx = selection[0]
+        if idx == 0:
+            return
+
+        self.strings[idx], self.strings[idx - 1] = (
+            self.strings[idx - 1],
+            self.strings[idx],
+        )
+        self.sync_strings_after_reorder(idx - 1)
+
+    def move_string_down(self):
+        selection = self.strings_listbox.curselection()
+        if not selection:
+            return
+        idx = selection[0]
+        if idx >= len(self.strings) - 1:
+            return
+
+        self.strings[idx], self.strings[idx + 1] = (
+            self.strings[idx + 1],
+            self.strings[idx],
+        )
+        self.sync_strings_after_reorder(idx + 1)
+
+    def sync_strings_after_reorder(self, target_idx):
+        self.strings_listbox.delete(0, tk.END)
+        for item in self.strings:
+            self.strings_listbox.insert(tk.END, f"{item[0]} = {item[1][:30]}...")
+
+        self.strings_listbox.select_clear(0, tk.END)
+        self.strings_listbox.select_set(target_idx)
+        self.strings_listbox.see(target_idx)
+        self.selected_string_idx = target_idx
+
+        self.on_string_select(None)
+
+        string_names = [s[0] for s in self.strings]
+        for config in self.bp_configs:
+            config["target_combo"]["values"] = string_names + [
+                "ep",
+                "zero",
+                "kernel32:VirtualAlloc",
+            ]
+            if config["action"].get() == "dump":
+                config["param_combo"]["values"] = REGISTERS + string_names
+
+        self.rebuild_byte_explorer()
+        self.trigger_update()
 
     # ---------------------------------------------------------------------------
     # Byte Click & Grid Explorer
@@ -2241,25 +2802,57 @@ class CapeYaraBuilderApp(tk.Tk):
             if rule["strings"]:
                 lines.append("    strings:")
                 for item in rule["strings"]:
-                    if len(item) == 5:
+                    if len(item) >= 11:
+                        (
+                            name,
+                            val,
+                            is_bytes,
+                            ascii_val,
+                            wide_val,
+                            nocase_val,
+                            fullword_val,
+                            private_val,
+                            xor_val,
+                            base64_val,
+                            base64wide_val,
+                        ) = item[:11]
+                    elif len(item) == 8:
+                        (
+                            name,
+                            val,
+                            is_bytes,
+                            ascii_val,
+                            wide_val,
+                            nocase_val,
+                            fullword_val,
+                            private_val,
+                        ) = item
+                        xor_val, base64_val, base64wide_val = False, False, False
+                    elif len(item) == 5:
                         name, val, is_bytes, ascii_val, wide_val = item
+                        nocase_val, fullword_val, private_val = False, False, False
+                        xor_val, base64_val, base64wide_val = False, False, False
                     elif len(item) == 4:
                         name, val, ascii_val, wide_val = item
                         is_bytes = val.strip().startswith("{") and val.strip().endswith(
                             "}"
                         )
+                        nocase_val, fullword_val, private_val = False, False, False
+                        xor_val, base64_val, base64wide_val = False, False, False
                     else:
                         name, val = item
                         is_bytes = val.strip().startswith("{") and val.strip().endswith(
                             "}"
                         )
                         ascii_val, wide_val = False, False
+                        nocase_val, fullword_val, private_val = False, False, False
+                        xor_val, base64_val, base64wide_val = False, False, False
 
                     clean_val = val.strip()
                     formatted_val = val
                     if is_bytes:
                         if not clean_val.startswith("{"):
-                            formatted_val = f"{{ {clean_val} }}"
+                            formatted_val = f"{{{clean_val}}}"
                         else:
                             formatted_val = clean_val
                     else:
@@ -2273,16 +2866,33 @@ class CapeYaraBuilderApp(tk.Tk):
                             modifiers.append("ascii")
                         if wide_val:
                             modifiers.append("wide")
+                        if nocase_val:
+                            modifiers.append("nocase")
+                        if fullword_val:
+                            modifiers.append("fullword")
+                        if private_val:
+                            modifiers.append("private")
+                        if xor_val:
+                            modifiers.append("xor")
+                        if base64_val:
+                            modifiers.append("base64")
+                        if base64wide_val:
+                            modifiers.append("base64wide")
                         if modifiers:
                             formatted_val = f"{formatted_val} {' '.join(modifiers)}"
 
                     lines.append(f"        {name} = {formatted_val}")
 
             lines.append("    condition:")
-            if rule["strings"]:
-                lines.append("        all of them")
+            cond = rule.get("condition", "").strip()
+            if cond:
+                for cond_line in cond.splitlines():
+                    lines.append(f"        {cond_line}")
             else:
-                lines.append("        uint16(0) == 0x5A4D")
+                if rule["strings"]:
+                    lines.append("        all of them")
+                else:
+                    lines.append("        uint16(0) == 0x5A4D")
             lines.append("}")
 
             rules_out.append("\n".join(lines))
@@ -2291,6 +2901,7 @@ class CapeYaraBuilderApp(tk.Tk):
 
         self.preview_text.delete("1.0", tk.END)
         self.preview_text.insert("1.0", final_doc)
+        self.update_line_numbers()
 
     # ---------------------------------------------------------------------------
     # Intelligence and Validation Engine
@@ -2302,6 +2913,17 @@ class CapeYaraBuilderApp(tk.Tk):
             return
 
         rule = self.rules[self.selected_rule_idx]
+
+        # Compile and validate YARA syntax using yara-python
+        try:
+            import yara
+
+            preview_content = self.preview_text.get("1.0", tk.END)
+            yara.compile(source=preview_content)
+        except yara.SyntaxError as e:
+            warnings.append(f"[!] YARA Syntax Error: {e}")
+        except Exception as e:
+            warnings.append(f"[!] YARA Compiler Error: {e}")
 
         # Check 'clear' option across rules
         if self.selected_rule_idx == 0:
@@ -2477,6 +3099,74 @@ class CapeYaraBuilderApp(tk.Tk):
             else:
                 if not val.strip():
                     warnings.append(f"[!] Warning: YARA string '{name}' is empty.")
+
+        # YARA Condition Validation
+        def check_balanced(s):
+            stack = []
+            mapping = {")": "(", "}": "{", "]": "["}
+            for idx, char in enumerate(s):
+                if char in "({[":
+                    stack.append((char, idx))
+                elif char in ")}]":
+                    if not stack or stack[-1][0] != mapping[char]:
+                        return False, f"Mismatched closing '{char}' at position {idx}"
+                    stack.pop()
+            if stack:
+                char, idx = stack[-1]
+                return False, f"Unclosed '{char}' at position {idx}"
+            return True, ""
+
+        condition = rule.get("condition", "").strip()
+        if not condition:
+            warnings.append("[!] Error (Condition): YARA rule condition is empty.")
+        else:
+            balanced, balanced_msg = check_balanced(condition)
+            if not balanced:
+                warnings.append(f"[!] Warning (Condition): {balanced_msg}")
+
+            import re
+
+            # Find all string identifiers referenced in the condition
+            id_matches = re.findall(r"([$#@!][a-zA-Z0-9_]+\*?)", condition)
+
+            referenced_strings = set()
+            contains_them = re.search(r"\bthem\b", condition, re.IGNORECASE) is not None
+
+            for match in id_matches:
+                base = match[1:]  # strip $, #, @, !
+                if base.endswith("*"):
+                    prefix = "$" + base[:-1]
+                    matched_any = False
+                    for ds in defined_strings:
+                        if ds.startswith(prefix):
+                            referenced_strings.add(ds)
+                            matched_any = True
+                    if not matched_any:
+                        warnings.append(
+                            f"[!] Warning (Condition): Wildcard '{match}' matches no strings defined in the rule."
+                        )
+                else:
+                    full_name = "$" + base
+                    if full_name in defined_strings:
+                        referenced_strings.add(full_name)
+                    else:
+                        warnings.append(
+                            f"[!] Warning (Condition): String identifier '{match}' is used but not defined in the rule's strings."
+                        )
+
+            if contains_them:
+                referenced_strings.update(defined_strings)
+
+            # Check if all defined strings are referenced in condition
+            required_strings = {
+                name for name in defined_strings if not name.startswith("$_")
+            }
+            unref_strings = required_strings - referenced_strings
+            if unref_strings:
+                for u_str in sorted(unref_strings):
+                    warnings.append(
+                        f"[!] Warning (Condition): Defined string '{u_str}' is not referenced in the condition."
+                    )
 
         self.warning_text.config(state=tk.NORMAL)
         self.warning_text.delete("1.0", tk.END)
