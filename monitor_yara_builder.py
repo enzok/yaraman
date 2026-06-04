@@ -56,6 +56,7 @@ REGISTERS = [
 
 # Debugger Actions List
 ACTIONS = [
+    "",
     "scan",
     "dumpimage",
     "dump",
@@ -110,13 +111,7 @@ ACTIONS = [
 
 ACTION_KEYWORDS = ["src", "dst", "&src", "&dst"]
 
-DUMPIMAGE_OPTIONS = [
-    "",
-    "0x400000",
-    REGISTERS,
-    ACTION_KEYWORDS,
-    "kernel32:VirtualAlloc",
-]
+DUMPIMAGE_OPTIONS = ["", "0x400000", "kernel32:VirtualAlloc", "caller", "base"] + REGISTERS + ACTION_KEYWORDS
 
 # Actions requiring parameter configurations
 ACTIONS_WITH_PARAM = {
@@ -305,6 +300,7 @@ def parse_cape_options(opts_str: str, rule: dict):
         "exclude-apis": "",
         "include-apis": "",
         "sysbpmode": "",
+        "softbpmode": "",
         "dumpsize": "",
     }
     rule["breakpoints"] = [
@@ -314,7 +310,7 @@ def parse_cape_options(opts_str: str, rule: dict):
             "target": "",
             "offset_type": "start",
             "offset": "0",
-            "action": "dumpimage",
+            "action": "",
             "action_param": "",
             "hc": "1",
         }
@@ -322,6 +318,8 @@ def parse_cape_options(opts_str: str, rule: dict):
     ]
 
     sysbp_raw_list = []
+    softbp_raw_list = []
+    softbp_action_raw_list = []
 
     for part in parts:
         if "=" in part:
@@ -351,10 +349,18 @@ def parse_cape_options(opts_str: str, rule: dict):
                 rule["global_options"]["include-apis"] = val
             elif key == "sysbpmode":
                 rule["global_options"]["sysbpmode"] = val
+            elif key == "softbpmode":
+                rule["global_options"]["softbpmode"] = val
             elif key == "dumpsize":
                 rule["global_options"]["dumpsize"] = val
             elif key == "sysbp":
                 sysbp_raw_list = [t.strip() for t in val.split(":") if t.strip()]
+            elif key == "bp":
+                softbp_raw_list = [t.strip() for t in val.split(":") if t.strip()]
+            elif key == "action":
+                softbp_action_raw_list = [
+                    t.strip() for t in val.split("|") if t.strip()
+                ]
             else:
                 m = re.match(r"^(bp|br|action|hc)(\d)$", key)
                 if m:
@@ -406,6 +412,34 @@ def parse_cape_options(opts_str: str, rule: dict):
                 bp["target"] = target
                 bp["offset_type"] = off_type
                 bp["offset"] = offset
+                assigned = True
+                break
+        if not assigned:
+            pass
+
+    for i, softbp_val in enumerate(softbp_raw_list):
+        target, off_type, offset = parse_bp_target_value(softbp_val)
+
+        action_val = ""
+        action_param = ""
+        if i < len(softbp_action_raw_list):
+            raw_action = softbp_action_raw_list[i]
+            if ":" in raw_action:
+                action_val, action_param = raw_action.split(":", 1)
+            else:
+                action_val = raw_action
+
+        assigned = False
+        for bp in rule["breakpoints"]:
+            if not bp["enabled"]:
+                bp["enabled"] = True
+                bp["bp_type"] = "softbp"
+                bp["target"] = target
+                bp["offset_type"] = off_type
+                bp["offset"] = offset
+                if action_val:
+                    bp["action"] = action_val
+                    bp["action_param"] = action_param
                 assigned = True
                 break
         if not assigned:
@@ -484,6 +518,7 @@ def import_yara_file(file_content: str):
                     "exclude-apis": "",
                     "include-apis": "",
                     "sysbpmode": "",
+                    "softbpmode": "",
                     "dumpsize": "",
                 },
                 "breakpoints": [
@@ -493,7 +528,7 @@ def import_yara_file(file_content: str):
                         "target": "",
                         "offset_type": "start",
                         "offset": "0",
-                        "action": "dumpimage",
+                        "action": "",
                         "action_param": "",
                         "hc": "1",
                     }
@@ -947,6 +982,7 @@ class CapeYaraBuilderApp(tk.Tk):
         self.opt_exclude_apis = tk.StringVar(value="")
         self.opt_include_apis = tk.StringVar(value="")
         self.opt_sysbpmode = tk.StringVar(value="")
+        self.opt_softbpmode = tk.StringVar(value="")
         self.opt_dumpsize = tk.StringVar(value="")
 
         row = 0
@@ -1038,6 +1074,11 @@ class CapeYaraBuilderApp(tk.Tk):
             "Syscall BP Mode (sysbpmode):",
             self.opt_sysbpmode,
             "Mode for syscall breakpoints. Use 1 for indirect syscalls.",
+        )
+        add_entry(
+            "Soft BP Mode (softbpmode):",
+            self.opt_softbpmode,
+            "Mode for software breakpoints. Use 1 to change BP behavior.",
         )
         add_entry(
             "Exclude APIs:",
@@ -1331,7 +1372,7 @@ class CapeYaraBuilderApp(tk.Tk):
             target_var = tk.StringVar(value="")
             offset_type_var = tk.StringVar(value="start")
             offset_var = tk.StringVar(value="0")
-            action_var = tk.StringVar(value="dumpimage")
+            action_var = tk.StringVar(value="")
             action_param_var = tk.StringVar(value="")
             hc_var = tk.StringVar(value="1")
 
@@ -1351,7 +1392,7 @@ class CapeYaraBuilderApp(tk.Tk):
             type_combo = ttk.Combobox(
                 bp_tab,
                 textvariable=bp_type_var,
-                values=["bp", "br", "sysbp"],
+                values=["bp", "br", "sysbp", "softbp"],
                 width=15,
                 state="readonly",
             )
@@ -1365,7 +1406,7 @@ class CapeYaraBuilderApp(tk.Tk):
                 row=2, column=0, sticky=tk.W, pady=3
             )
             target_combo = ttk.Combobox(bp_tab, textvariable=target_var, width=15)
-            target_combo["values"] = ["ep", "zero"]
+            target_combo["values"] = ["ep", "zero"] + REGISTERS
             target_combo.grid(row=2, column=1, sticky=tk.W, pady=3, padx=2)
             target_combo.bind("<<ComboboxSelected>>", self.trigger_update)
             target_combo.bind("<KeyRelease>", self.trigger_update)
@@ -1611,6 +1652,12 @@ class CapeYaraBuilderApp(tk.Tk):
             cfg["param_frame"].grid_remove()
             cfg["hc_lbl"].grid_remove()
             cfg["hc_entry"].grid_remove()
+        elif bp_type == "softbp":
+            # Show action, hide hit count inputs
+            cfg["action_lbl"].grid(row=5, column=0, sticky=tk.W, pady=3)
+            cfg["action_combo"].grid(row=5, column=1, sticky=tk.W, pady=3, padx=2)
+            cfg["hc_lbl"].grid_remove()
+            cfg["hc_entry"].grid_remove()
         else:
             # Show action and hit count inputs
             cfg["action_lbl"].grid(row=5, column=0, sticky=tk.W, pady=3)
@@ -1618,6 +1665,7 @@ class CapeYaraBuilderApp(tk.Tk):
             cfg["hc_lbl"].grid(row=7, column=0, sticky=tk.W, pady=3)
             cfg["hc_entry"].grid(row=7, column=1, sticky=tk.W, pady=3, padx=2)
 
+        if bp_type != "sysbp":
             # Handle action parameter visibility
             action = cfg["action"].get()
             if action in ACTIONS_WITH_PARAM:
@@ -1677,6 +1725,7 @@ class CapeYaraBuilderApp(tk.Tk):
                 "exclude-apis": "",
                 "include-apis": "",
                 "sysbpmode": "",
+                "softbpmode": "",
                 "dumpsize": "",
             },
             "breakpoints": [
@@ -1686,7 +1735,7 @@ class CapeYaraBuilderApp(tk.Tk):
                     "target": "",
                     "offset_type": "start",
                     "offset": "0",
-                    "action": "dumpimage",
+                    "action": "",
                     "action_param": "",
                     "hc": "1",
                 }
@@ -1793,6 +1842,7 @@ class CapeYaraBuilderApp(tk.Tk):
         opts["exclude-apis"] = self.opt_exclude_apis.get().strip()
         opts["include-apis"] = self.opt_include_apis.get().strip()
         opts["sysbpmode"] = self.opt_sysbpmode.get().strip()
+        opts["softbpmode"] = self.opt_softbpmode.get().strip()
         opts["dumpsize"] = self.opt_dumpsize.get().strip()
 
         # Breakpoints
@@ -2006,6 +2056,7 @@ class CapeYaraBuilderApp(tk.Tk):
         self.opt_exclude_apis.set(opts.get("exclude-apis", ""))
         self.opt_include_apis.set(opts.get("include-apis", ""))
         self.opt_sysbpmode.set(opts.get("sysbpmode", ""))
+        self.opt_softbpmode.set(opts.get("softbpmode", ""))
         self.opt_dumpsize.set(opts.get("dumpsize", ""))
 
         string_names = [s[0] for s in self.strings]
@@ -2665,6 +2716,7 @@ class CapeYaraBuilderApp(tk.Tk):
         is_count_non_default = opts.get("count", "0").strip() not in ("", "0")
         is_limit_non_default = opts.get("dump-limit", "10").strip() not in ("", "10")
         is_sysbpmode_non_default = opts.get("sysbpmode", "").strip() != ""
+        is_softbpmode_non_default = opts.get("softbpmode", "").strip() != ""
         is_dumpsize_non_default = opts.get("dumpsize", "").strip() != ""
         is_other_non_default = (
             opts.get("log-exceptions", False)
@@ -2685,6 +2737,7 @@ class CapeYaraBuilderApp(tk.Tk):
             and not is_limit_non_default
             and not is_other_non_default
             and not is_sysbpmode_non_default
+            and not is_softbpmode_non_default
         ):
             return ""
 
@@ -2716,6 +2769,10 @@ class CapeYaraBuilderApp(tk.Tk):
         if sysbpmode_val:
             parts.append(f"sysbpmode={sysbpmode_val}")
 
+        softbpmode_val = opts.get("softbpmode", "").strip()
+        if softbpmode_val:
+            parts.append(f"softbpmode={softbpmode_val}")
+
         dumpsize_val = opts.get("dumpsize", "").strip()
         if dumpsize_val:
             parts.append(f"dumpsize={dumpsize_val}")
@@ -2727,8 +2784,10 @@ class CapeYaraBuilderApp(tk.Tk):
         if inc_apis:
             parts.append(f"include-apis={inc_apis}")
 
-        # Partition slots into standard (bp/br) vs. syscall (sysbp)
+        # Partition slots into standard (bp/br), syscall (sysbp), and softbp (bp)
         sysbp_targets = []
+        softbp_targets = []
+        softbp_actions = []
 
         for i, bp in enumerate(rule["breakpoints"]):
             if not bp["enabled"]:
@@ -2741,7 +2800,7 @@ class CapeYaraBuilderApp(tk.Tk):
 
             # Format breakpoint target with offset
             bp_target = target
-            if off_val:
+            if off_val and off_val != "0":
                 sign = ""
                 if not off_val.startswith("+") and not off_val.startswith("-"):
                     sign = "+"
@@ -2750,9 +2809,25 @@ class CapeYaraBuilderApp(tk.Tk):
                     bp_target = f"{target}*{sign}{off_val}"
                 else:
                     bp_target = f"{target}{sign}{off_val}"
+            else:
+                if off_mode == "end":
+                    bp_target = f"{target}*"
+                else:
+                    bp_target = target
 
             if bp_type == "sysbp":
                 sysbp_targets.append(bp_target)
+            elif bp_type == "softbp":
+                softbp_targets.append(bp_target)
+                action = bp["action"].strip()
+                action_param = bp.get("action_param", "").strip()
+                formatted_action = action
+                if action in ACTIONS_WITH_PARAM and action_param:
+                    formatted_action = f"{action}:{action_param}"
+                if formatted_action:
+                    softbp_actions.append(formatted_action)
+                else:
+                    softbp_actions.append("")
             else:
                 action = bp["action"].strip()
                 action_param = bp.get("action_param", "").strip()
@@ -2764,13 +2839,22 @@ class CapeYaraBuilderApp(tk.Tk):
                 if action in ACTIONS_WITH_PARAM and action_param:
                     formatted_action = f"{action}:{action_param}"
 
-                parts.append(f"action{i}={formatted_action}")
+                if formatted_action:
+                    parts.append(f"action{i}={formatted_action}")
                 if hc:
                     parts.append(f"hc{i}={hc}")
 
         # Combined syscall breakpoint output
         if sysbp_targets:
             parts.append(f"sysbp={':'.join(sysbp_targets)}")
+
+        # Combined softbp output
+        if softbp_targets:
+            parts.append(f"bp={':'.join(softbp_targets)}")
+            while softbp_actions and not softbp_actions[-1]:
+                softbp_actions.pop()
+            if softbp_actions:
+                parts.append(f"action={'|'.join(softbp_actions)}")
 
         return ",".join(parts)
 
@@ -2944,6 +3028,7 @@ class CapeYaraBuilderApp(tk.Tk):
             "exclude-apis",
             "include-apis",
             "sysbpmode",
+            "softbpmode",
             "dumpsize",
         ]
         for key in global_keys:
