@@ -1055,6 +1055,18 @@ class CapeYaraBuilderApp(tk.Tk):
             "Ensure hooks are not overwritten by malware packing loops.",
         )
 
+        cb_softbpmode = ttk.Checkbutton(
+            scroll_frame,
+            text="Soft BP Mode (softbpmode)",
+            variable=self.opt_softbpmode,
+            onvalue="1",
+            offvalue="",
+            command=self.trigger_update
+        )
+        cb_softbpmode.grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=3)
+        ToolTip(cb_softbpmode, "Mode for software breakpoints. Use 1 to change BP behavior.")
+        row += 1
+
         add_entry(
             "API Count Limit:",
             self.opt_count,
@@ -1074,11 +1086,6 @@ class CapeYaraBuilderApp(tk.Tk):
             "Syscall BP Mode (sysbpmode):",
             self.opt_sysbpmode,
             "Mode for syscall breakpoints. Use 1 for indirect syscalls.",
-        )
-        add_entry(
-            "Soft BP Mode (softbpmode):",
-            self.opt_softbpmode,
-            "Mode for software breakpoints. Use 1 to change BP behavior.",
         )
         add_entry(
             "Exclude APIs:",
