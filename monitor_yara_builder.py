@@ -8,6 +8,8 @@ used by the CAPE Sandbox monitor (capemon / YaraHarness).
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+from yarg_engine import YargOptions, generate
+
 # ---------------------------------------------------------------------------
 # Theme Colors & Settings (Dark Cyber Theme)
 # ---------------------------------------------------------------------------
@@ -224,6 +226,10 @@ def parse_yara_hex(hex_str: str):
                     size = int(val)
                 except ValueError:
                     size = 1
+        elif rt.startswith("(") and rt.endswith(")"):
+            # Alternative set like (44|4C|54|5C) - one byte, several candidates
+            is_wildcard = True
+            size = 1
         elif "?" in rt or "??" in rt:
             is_wildcard = True
             size = 1
@@ -1133,6 +1139,15 @@ class CapeYaraBuilderApp(tk.Tk):
             btn_frame, text="+ Bytes", width=8, command=self.add_bytes_pattern
         )
         add_bytes_btn.pack(side=tk.LEFT, padx=2)
+
+        yarg_btn = ttk.Button(
+            btn_frame, text="From Code", width=10, command=self.open_yarg_dialog
+        )
+        yarg_btn.pack(side=tk.LEFT, padx=2)
+        ToolTip(
+            yarg_btn,
+            "Paste x86/x64 instruction bytes and generate a parameterized hex pattern.",
+        )
 
         up_btn = ttk.Button(btn_frame, text="▲", width=4, command=self.move_string_up)
         up_btn.pack(side=tk.LEFT, padx=2)
@@ -2377,6 +2392,193 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         self.sync_strings_listbox_and_select_last()
 
+    def open_yarg_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("Generate Pattern from Code")
+        dlg.geometry("760x560")
+        dlg.configure(bg=BG_MAIN)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        opt_vars = {
+            "gp": tk.BooleanVar(value=False),
+            "x86": tk.BooleanVar(value=False),
+            "keep_disp": tk.BooleanVar(value=False),
+            "keep_imm": tk.BooleanVar(value=False),
+            "all_imm": tk.BooleanVar(value=False),
+            "strip": tk.BooleanVar(value=True),
+        }
+        offset_labels = {
+            "Full wildcard": 0,
+            "Keep last byte": 1,
+            "Keep last 2 bytes": 2,
+        }
+        offset_var = tk.StringVar(value="Keep last byte")
+
+        ttk.Label(
+            dlg, text="Instruction bytes:", foreground=FG_SECONDARY, background=BG_MAIN
+        ).pack(anchor=tk.W, padx=10, pady=(10, 2))
+
+        input_text = tk.Text(
+            dlg,
+            height=4,
+            bg=BG_INPUT,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief="solid",
+            bd=1,
+            font=FONT_CODE,
+            wrap=tk.WORD,
+        )
+        input_text.pack(fill=tk.X, padx=10)
+
+        opt_frame = ttk.Frame(dlg, padding=(10, 6))
+        opt_frame.pack(fill=tk.X)
+
+        flag_help = {
+            "gp": "Wildcard GP register encoding (REX, ModR/M, SIB, PUSH/POP +r).",
+            "x86": "Decode as 32-bit code (default is x64).",
+            "keep_disp": "Do NOT wildcard displacements.",
+            "keep_imm": "Do NOT wildcard stack-relative immediates.",
+            "all_imm": "Wildcard every immediate unconditionally.",
+            "strip": "Strip trailing ?? from the finished pattern.",
+        }
+        for name, var in opt_vars.items():
+            cb = ttk.Checkbutton(opt_frame, text=name, variable=var)
+            cb.pack(side=tk.LEFT, padx=4)
+            ToolTip(cb, flag_help[name])
+
+        off_frame = ttk.Frame(dlg, padding=(10, 0))
+        off_frame.pack(fill=tk.X)
+        ttk.Label(off_frame, text="Branch offsets:", foreground=FG_SECONDARY).pack(
+            side=tk.LEFT
+        )
+        off_combo = ttk.Combobox(
+            off_frame,
+            textvariable=offset_var,
+            values=list(offset_labels),
+            state="readonly",
+            width=18,
+        )
+        off_combo.pack(side=tk.LEFT, padx=6)
+
+        ttk.Label(
+            dlg,
+            text="Decode (offset | len | bytes | pattern):",
+            foreground=FG_SECONDARY,
+        ).pack(anchor=tk.W, padx=10, pady=(8, 2))
+
+        decode_text = tk.Text(
+            dlg,
+            bg=BG_INPUT,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief="solid",
+            bd=1,
+            font=FONT_CODE,
+            wrap=tk.NONE,
+            height=12,
+        )
+        decode_text.pack(fill=tk.BOTH, expand=True, padx=10)
+        decode_text.tag_config("warn", foreground=ACCENT_ORANGE)
+        decode_text.tag_config("err", foreground=ACCENT_ERROR)
+
+        ttk.Label(dlg, text="Pattern:", foreground=FG_SECONDARY).pack(
+            anchor=tk.W, padx=10, pady=(8, 2)
+        )
+        pattern_text = tk.Text(
+            dlg,
+            height=3,
+            bg=BG_INPUT,
+            fg=ACCENT_RED,
+            insertbackground=FG_PRIMARY,
+            relief="solid",
+            bd=1,
+            font=FONT_CODE,
+            wrap=tk.WORD,
+        )
+        pattern_text.pack(fill=tk.X, padx=10)
+
+        state = {"pattern": ""}
+
+        def do_decode(event=None):
+            opts = YargOptions(
+                offset_mode=offset_labels[offset_var.get()],
+                **{k: v.get() for k, v in opt_vars.items()},
+            )
+            decode_text.delete("1.0", tk.END)
+            pattern_text.delete("1.0", tk.END)
+            state["pattern"] = ""
+
+            try:
+                pattern, instrs, warnings = generate(
+                    input_text.get("1.0", tk.END), opts
+                )
+            except ValueError as exc:
+                decode_text.insert(tk.END, f"[!] {exc}\n", "err")
+                return
+
+            for instr in instrs:
+                raw = " ".join(f"{b:02X}" for b in instr.raw)
+                decode_text.insert(
+                    tk.END,
+                    f"{instr.offset:4d}  {instr.length:2d}  {raw:<26}  "
+                    f"{' '.join(instr.tokens)}\n",
+                )
+            for msg in warnings:
+                decode_text.insert(tk.END, f"[!] {msg}\n", "warn")
+
+            state["pattern"] = pattern
+            pattern_text.insert(tk.END, pattern)
+
+        btn_frame = ttk.Frame(dlg, padding=10)
+        btn_frame.pack(fill=tk.X)
+
+        def do_insert():
+            if not state["pattern"]:
+                messagebox.showwarning(
+                    "Nothing to insert",
+                    "Decode some instruction bytes first.",
+                    parent=dlg,
+                )
+                return
+            self.strings.append(
+                (
+                    f"$pat_{len(self.strings) + 1}",
+                    f"{{{state['pattern']}}}",
+                    True,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                )
+            )
+            dlg.destroy()
+            self.sync_strings_listbox_and_select_last()
+
+        ttk.Button(btn_frame, text="Decode", command=do_decode).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Button(
+            btn_frame,
+            text="Insert as Pattern",
+            style="Accent.TButton",
+            command=do_insert,
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text="Cancel", command=dlg.destroy).pack(
+            side=tk.LEFT, padx=4
+        )
+
+        for var in opt_vars.values():
+            var.trace_add("write", lambda *_: do_decode())
+        off_combo.bind("<<ComboboxSelected>>", do_decode)
+        input_text.bind("<KeyRelease>", do_decode)
+        input_text.focus_set()
+
     def sync_strings_listbox_and_select_last(self):
         self.strings_listbox.delete(0, tk.END)
         for item in self.strings:
@@ -2385,6 +2587,17 @@ class CapeYaraBuilderApp(tk.Tk):
         self.strings_listbox.select_clear(0, tk.END)
         self.strings_listbox.select_set(idx)
         self.on_string_select(None)
+
+        string_names = [s[0] for s in self.strings]
+        for config in self.bp_configs:
+            config["target_combo"]["values"] = string_names + [
+                "ep",
+                "zero",
+                "kernel32:VirtualAlloc",
+            ]
+            if config["action"].get() == "dump":
+                config["param_combo"]["values"] = REGISTERS + string_names
+
         self.trigger_update()
 
     def delete_string(self):
@@ -3008,13 +3221,19 @@ class CapeYaraBuilderApp(tk.Tk):
         # Compile and validate YARA syntax using yara-python
         try:
             import yara
+        except ImportError:
+            yara = None
+            warnings.append(
+                "[!] yara-python not installed - rule syntax is not being validated."
+            )
 
-            preview_content = self.preview_text.get("1.0", tk.END)
-            yara.compile(source=preview_content)
-        except yara.SyntaxError as e:
-            warnings.append(f"[!] YARA Syntax Error: {e}")
-        except Exception as e:
-            warnings.append(f"[!] YARA Compiler Error: {e}")
+        if yara is not None:
+            try:
+                yara.compile(source=self.preview_text.get("1.0", tk.END))
+            except yara.SyntaxError as e:
+                warnings.append(f"[!] YARA Syntax Error: {e}")
+            except Exception as e:
+                warnings.append(f"[!] YARA Compiler Error: {e}")
 
         # Check 'clear' option across rules
         if self.selected_rule_idx == 0:
