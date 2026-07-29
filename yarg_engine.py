@@ -10,7 +10,7 @@ structure, so a pattern survives recompilation of the same source.
 Pure stdlib. No disassembler, no network.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
 LEGACY_PREFIXES = frozenset(
@@ -465,14 +465,10 @@ def parameterize(instr: Instr, opts: YargOptions) -> List[str]:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-def generate(text: str, opts: YargOptions) -> Tuple[str, List[Instr], List[str]]:
-    """
-    Parameterize pasted instruction bytes.
-
-    Returns (pattern, decoded instructions with .tokens filled in, warnings).
-    Raises ValueError only when the input is not parseable as hex.
-    """
-    data = parse_hex(text)
+def generate_from_bytes(
+    data: bytes, opts: YargOptions
+) -> Tuple[str, List[Instr], List[str]]:
+    """Parameterize a byte block. Returns (pattern, instructions, warnings)."""
     if not data:
         return "", [], []
 
@@ -490,3 +486,287 @@ def generate(text: str, opts: YargOptions) -> Tuple[str, List[Instr], List[str]]
             warnings.append("pattern is entirely wildcards - nothing left after strip")
 
     return " ".join(tokens), instrs, warnings
+
+
+def generate(text: str, opts: YargOptions) -> Tuple[str, List[Instr], List[str]]:
+    """
+    Parameterize pasted instruction bytes.
+
+    Returns (pattern, decoded instructions with .tokens filled in, warnings).
+    Raises ValueError only when the input is not parseable as hex.
+    """
+    return generate_from_bytes(parse_hex(text), opts)
+
+
+def generate_from_file(
+    path: str,
+    opts: YargOptions,
+    offset: Optional[int] = None,
+    rva: Optional[int] = None,
+    size: int = 64,
+) -> Tuple[str, List[Instr], List[str]]:
+    """
+    Parameterize `size` bytes read from a PE at a file offset or an RVA.
+
+    Architecture comes from the PE header unless opts.x86 is already set.
+    Raises ValueError for unusable input (missing/oversized range, unmapped RVA).
+    """
+    import pe_utils
+
+    with open(path, "rb") as f:
+        data = f.read()
+
+    warnings: List[str] = []
+    effective = opts
+
+    try:
+        pe = pe_utils.parse_pe(data)
+        if not opts.x86 and not pe.is_64bit:
+            effective = replace(opts, x86=True)
+            warnings.append("PE machine is i386 - decoding as 32-bit")
+    except pe_utils.PeError as exc:
+        pe = None
+        warnings.append(f"{exc} - reading at the raw file offset")
+
+    if rva is not None:
+        if pe is None:
+            raise ValueError("rva was given but the file is not a readable PE")
+        mapped = pe_utils.rva_to_offset(pe, rva)
+        if mapped is None:
+            raise ValueError(f"RVA 0x{rva:X} is not backed by file data in any section")
+        start = mapped
+    elif offset is not None:
+        start = offset
+    else:
+        raise ValueError("either offset or rva must be given")
+
+    if start < 0 or start >= len(data):
+        raise ValueError(f"offset 0x{start:X} is outside the file ({len(data)} bytes)")
+    if size <= 0:
+        raise ValueError("size must be positive")
+
+    block = data[start : start + size]
+    if len(block) < size:
+        warnings.append(
+            f"only {len(block)} of {size} requested bytes available before end of file"
+        )
+
+    pattern, instrs, decode_warnings = generate_from_bytes(block, effective)
+    return pattern, instrs, warnings + decode_warnings
+
+
+# ---------------------------------------------------------------------------
+# IDA MCP mode
+# ---------------------------------------------------------------------------
+IDA_MCP_URL = "http://127.0.0.1:13337/mcp"
+
+
+class IdaUnavailable(Exception):
+    """IDA MCP could not be reached or returned something unusable."""
+
+
+def _ida_call(tool: str, arguments: dict, timeout: float = 20.0):
+    """One JSON-RPC tools/call against IDA MCP. Returns the decoded text payload."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        }
+    ).encode()
+
+    req = urllib.request.Request(
+        IDA_MCP_URL,
+        data=body,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.URLError as exc:
+        raise IdaUnavailable(
+            f"IDA MCP not reachable on {IDA_MCP_URL} - is IDA open with the MCP plugin running? ({exc.reason})"
+        )
+    except OSError as exc:
+        raise IdaUnavailable(f"IDA MCP request failed: {exc}")
+
+    # Servers may answer as plain JSON or as an SSE "data:" stream.
+    payload = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+    if payload is None:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            raise IdaUnavailable(f"IDA MCP returned no JSON payload for {tool}")
+
+    if "error" in payload:
+        raise IdaUnavailable(f"IDA MCP error on {tool}: {payload['error']}")
+
+    result = payload.get("result", payload)
+    content = result.get("content") if isinstance(result, dict) else None
+    if isinstance(content, list):
+        texts = [c.get("text", "") for c in content if isinstance(c, dict)]
+        joined = "\n".join(t for t in texts if t)
+        try:
+            return json.loads(joined)
+        except ValueError:
+            return joined
+    return result
+
+
+def _ida_first_list(value):
+    """IDA MCP tools return either a list or a dict wrapping one; normalise."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        for key in ("functions", "blocks", "regions", "results", "items", "data"):
+            if isinstance(value.get(key), list):
+                return value[key]
+    return []
+
+
+def _as_int(value):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 16 if value.lower().startswith("0x") else 0)
+        except ValueError:
+            return None
+    return None
+
+
+def block_threshold(count: int) -> int:
+    """~75% of blocks must match: tolerates a few compiler-inserted blocks."""
+    half = count // 2 + 1
+    return min(count, half + half // 2)
+
+
+def is_weak_pattern(pattern: str) -> bool:
+    """True for patterns too generic to be worth keeping in a rule."""
+    tokens = pattern.split()
+    if not tokens:
+        return True
+    if all("?" in t for t in tokens):
+        return True
+    # a lone call/jmp with a wildcarded offset matches almost anything
+    if len(tokens) <= 5 and tokens[0] in ("E8", "E9"):
+        return True
+    return False
+
+
+def generate_from_ida(target: str, opts: YargOptions):
+    """
+    Build one pattern per basic block of an IDA function.
+
+    Returns (blocks, threshold, warnings) where blocks is a list of
+    {"start": int, "pattern": str, "instrs": [Instr]} for the surviving blocks.
+    Raises IdaUnavailable when IDA cannot be reached.
+    """
+    warnings: List[str] = []
+
+    funcs = _ida_first_list(_ida_call("lookup_funcs", {"queries": target}))
+    if not funcs:
+        raise IdaUnavailable(f"IDA MCP found no function matching '{target}'")
+
+    func = funcs[0]
+    start_ea = None
+    for key in ("start_ea", "start", "ea", "address", "addr"):
+        start_ea = _as_int(func.get(key)) if isinstance(func, dict) else None
+        if start_ea is not None:
+            break
+    if start_ea is None:
+        raise IdaUnavailable(f"could not read a start address from lookup_funcs: {func}")
+
+    raw_blocks = _ida_first_list(
+        _ida_call("basic_blocks", {"addrs": f"0x{start_ea:X}"})
+    )
+    if not raw_blocks:
+        raise IdaUnavailable(f"IDA MCP returned no basic blocks for 0x{start_ea:X}")
+
+    blocks = []
+    for rb in raw_blocks:
+        if not isinstance(rb, dict):
+            continue
+        b_start = _as_int(rb.get("start") or rb.get("start_ea"))
+        b_size = _as_int(rb.get("size"))
+        b_end = _as_int(rb.get("end") or rb.get("end_ea"))
+        if b_start is None:
+            continue
+        if b_size is None and b_end is not None:
+            b_size = b_end - b_start
+        if not b_size or b_size <= 0:
+            continue
+        blocks.append({"start": b_start, "size": b_size})
+
+    if not blocks:
+        raise IdaUnavailable("no usable basic blocks were returned")
+
+    byte_result = _ida_call(
+        "get_bytes",
+        {"regions": [{"addr": f"0x{b['start']:X}", "size": b["size"]} for b in blocks]},
+    )
+    regions = _ida_first_list(byte_result)
+
+    out = []
+    for idx, blk in enumerate(blocks):
+        hex_str = ""
+        if idx < len(regions):
+            region = regions[idx]
+            if isinstance(region, dict):
+                for key in ("bytes", "hex", "data", "value"):
+                    if isinstance(region.get(key), str):
+                        hex_str = region[key]
+                        break
+            elif isinstance(region, str):
+                hex_str = region
+        if not hex_str:
+            warnings.append(f"block {idx} at 0x{blk['start']:X}: no bytes returned")
+            continue
+
+        try:
+            data = parse_hex(hex_str)
+        except ValueError as exc:
+            warnings.append(f"block {idx} at 0x{blk['start']:X}: {exc}")
+            continue
+
+        if blk["size"] < 3:
+            warnings.append(
+                f"block {idx} at 0x{blk['start']:X}: only {blk['size']} bytes - skipped"
+            )
+            continue
+
+        pattern, instrs, block_warnings = generate_from_bytes(data, opts)
+        warnings.extend(
+            f"block {idx} at 0x{blk['start']:X}: {w}" for w in block_warnings
+        )
+
+        if is_weak_pattern(pattern):
+            warnings.append(
+                f"block {idx} at 0x{blk['start']:X}: pattern too generic - dropped"
+            )
+            continue
+
+        out.append({"start": blk["start"], "pattern": pattern, "instrs": instrs})
+
+    if not out:
+        raise IdaUnavailable(
+            "every basic block was dropped as too small or too generic to match on"
+        )
+
+    return out, block_threshold(len(out)), warnings

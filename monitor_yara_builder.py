@@ -5,10 +5,21 @@ A self-contained desktop GUI for designing and validating YARA rules
 used by the CAPE Sandbox monitor (capemon / YaraHarness).
 """
 
+import copy
+import json
+import os
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from yarg_engine import YargOptions, generate
+import pe_utils
+from yarg_engine import (
+    IdaUnavailable,
+    YargOptions,
+    generate,
+    generate_from_file,
+    generate_from_ida,
+)
 
 # ---------------------------------------------------------------------------
 # Theme Colors & Settings (Dark Cyber Theme)
@@ -112,6 +123,205 @@ ACTIONS = [
 ]
 
 ACTION_KEYWORDS = ["src", "dst", "&src", "&dst"]
+
+# A burst of keystrokes schedules one refresh instead of one per key.
+UPDATE_DELAY_MS = 150
+
+# Undo history depth. One entry per coalesced edit, not per keystroke.
+HISTORY_LIMIT = 100
+
+SESSION_VERSION = 1
+
+
+def session_path():
+    """Where the working session is autosaved between runs."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "yaraman", "session.json")
+
+# Debugger-relevant cape_options beyond the original set, grouped for the options
+# panel. Value semantics taken from capemon's config.c: "bool" options are tested
+# with value[0]=='1', so they are emitted as key=1; "entry" options pass through.
+EXTRA_OPTION_GROUPS = [
+    (
+        "Tracing & Stepping",
+        [
+            ("entry", "stepmode", "Step Mode (stepmode):", "Single-step mode. Numeric."),
+            (
+                "entry",
+                "trace-all",
+                "Trace All (trace-all):",
+                "Trace all threads rather than only the main thread. Numeric.",
+            ),
+            (
+                "entry",
+                "depth",
+                "Trace Depth (depth):",
+                "Call depth limit for tracing. Accepts a number or 'all'.",
+            ),
+            (
+                "entry",
+                "break-on-return",
+                "Break on Return (break-on-return):",
+                "Colon-separated list of APIs; breaks on each return address.",
+            ),
+            (
+                "entry",
+                "step-out",
+                "Step Out (step-out):",
+                "Address to step out to. Note: capemon writes this into bp0.",
+            ),
+            (
+                "entry",
+                "log-vexcept",
+                "Log Vectored Exceptions (log-vexcept):",
+                "Log vectored exception handler activity. Numeric.",
+            ),
+            ("bool", "loopskip", "loopskip (Skip trace loops)", "Skip repeated loops during instruction tracing."),
+            ("bool", "branch-trace", "branch-trace (Hardware branch trace)", "Enable branch tracing."),
+            ("bool", "break-on-jit", "break-on-jit (Break on .NET JIT)", "Break on JIT-compiled .NET native code."),
+            (
+                "bool",
+                "log-breakpoints",
+                "log-breakpoints (Log bp hits)",
+                "Log breakpoint hits to the behaviour log.",
+            ),
+        ],
+    ),
+    (
+        "Dumping & Payload Capture",
+        [
+            (
+                "entry",
+                "unpacker",
+                "Unpacker Mode (unpacker):",
+                "Passive unpacking of payloads. Numeric.",
+            ),
+            ("entry", "procdump", "Process Dump (procdump):", "Enable process dumps. Numeric."),
+            (
+                "entry",
+                "dump-on-api",
+                "Dump on API (dump-on-api):",
+                "Colon-separated APIs; dumps the calling module when one is used.",
+            ),
+            (
+                "entry",
+                "base-on-api",
+                "Base on API (base-on-api):",
+                "Colon-separated APIs; sets the breakpoint base address from them.",
+            ),
+            ("bool", "injection", "injection (Capture injected payloads)", "Capture payloads injected between processes."),
+            (
+                "bool",
+                "import-reconstruction",
+                "import-reconstruction (Rebuild IAT)",
+                "Reconstruct imports in process dumps.",
+            ),
+            ("bool", "dump-crypto", "dump-crypto (Dump crypto buffers)", "Dump buffers passed to crypto APIs."),
+            (
+                "bool",
+                "base-on-alloc",
+                "base-on-alloc (Base on exec alloc)",
+                "Base breakpoints on executable memory allocations.",
+            ),
+            (
+                "bool",
+                "base-on-caller",
+                "base-on-caller (Base on calling region)",
+                "Base breakpoints on new calling regions.",
+            ),
+        ],
+    ),
+    (
+        "In-Monitor Scanning & Hooks",
+        [
+            (
+                "entry",
+                "yara-timeout",
+                "YARA Timeout (yara-timeout):",
+                "Timeout for in-monitor YARA scans. 0 or less means unlimited.",
+            ),
+            ("bool", "yarascan", "yarascan (In-monitor YARA scans)", "Run YARA scans inside the monitor."),
+            ("bool", "zerohook", "zerohook (Disable all hooks)", "Disable all hooks except the essential ones."),
+        ],
+    ),
+]
+
+EXTRA_BOOL_KEYS = [
+    key for _, items in EXTRA_OPTION_GROUPS for kind, key, _, _ in items if kind == "bool"
+]
+EXTRA_ENTRY_KEYS = [
+    key for _, items in EXTRA_OPTION_GROUPS for kind, key, _, _ in items if kind == "entry"
+]
+
+# capemon accepts these spellings for the same option
+OPTION_ALIASES = {"log-bps": "log-breakpoints", "imprec": "import-reconstruction"}
+
+# Slot-indexed options stored per breakpoint alongside 'hc'
+BP_INDEXED_ENTRY_KEYS = ("count", "dumptype", "typestring", "instr")
+
+
+def default_global_options():
+    opts = {
+        "clear": False,
+        "count": "0",
+        "dump-limit": "10",
+        "log-exceptions": False,
+        "no-stealth": False,
+        "force-sleepskip": False,
+        "full-logs": False,
+        "ntdll-protect": False,
+        "hook-protect": False,
+        "exclude-apis": "",
+        "include-apis": "",
+        "sysbpmode": "",
+        "softbpmode": "",
+        "dumpsize": "",
+    }
+    for key in EXTRA_BOOL_KEYS:
+        opts[key] = False
+    for key in EXTRA_ENTRY_KEYS:
+        opts[key] = ""
+    return opts
+
+
+def default_breakpoints():
+    return [
+        {
+            "enabled": False,
+            "bp_type": "bp",
+            "target": "",
+            "offset_type": "start",
+            "offset": "0",
+            "action": "",
+            "action_param": "",
+            "hc": "1",
+            "bpva": False,
+            "count": "",
+            "dumptype": "",
+            "typestring": "",
+            "instr": "",
+        }
+        for _ in range(4)
+    ]
+
+
+# Keys that move the cursor without editing - allowed in the read-only preview
+PREVIEW_NAV_KEYS = {
+    "Left",
+    "Right",
+    "Up",
+    "Down",
+    "Home",
+    "End",
+    "Prior",
+    "Next",
+    "Shift_L",
+    "Shift_R",
+    "Control_L",
+    "Control_R",
+    "Alt_L",
+    "Alt_R",
+}
 
 DUMPIMAGE_OPTIONS = ["", "0x400000", "kernel32:VirtualAlloc", "caller", "base"] + REGISTERS + ACTION_KEYWORDS
 
@@ -255,11 +465,41 @@ def parse_yara_hex(hex_str: str):
 # YARA Rules Importer / Parser Logic
 # ---------------------------------------------------------------------------
 def strip_comments(text: str) -> str:
-    import re
+    """Strip // and /* */ comments, leaving anything inside "..." untouched."""
+    out = []
+    i = 0
+    n = len(text)
+    in_string = False
 
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//.*$", "", text, flags=re.MULTILINE)
-    return text
+    while i < n:
+        ch = text[i]
+
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+
+    return "".join(out)
 
 
 def parse_bp_target_value(val: str):
@@ -293,35 +533,11 @@ def parse_cape_options(opts_str: str, rule: dict):
 
     parts = [p.strip() for p in opts_str.split(",") if p.strip()]
 
-    rule["global_options"] = {
-        "clear": False,
-        "count": "0",
-        "dump-limit": "10",
-        "log-exceptions": False,
-        "no-stealth": False,
-        "force-sleepskip": False,
-        "full-logs": False,
-        "ntdll-protect": False,
-        "hook-protect": False,
-        "exclude-apis": "",
-        "include-apis": "",
-        "sysbpmode": "",
-        "softbpmode": "",
-        "dumpsize": "",
-    }
-    rule["breakpoints"] = [
-        {
-            "enabled": False,
-            "bp_type": "bp",
-            "target": "",
-            "offset_type": "start",
-            "offset": "0",
-            "action": "",
-            "action_param": "",
-            "hc": "1",
-        }
-        for _ in range(4)
-    ]
+    rule["global_options"] = default_global_options()
+    rule["breakpoints"] = default_breakpoints()
+    # sysbp=/bp= are unbounded colon-lists but only 4 slots exist; anything that
+    # does not fit is recorded here so run_validation can report the loss.
+    rule["dropped_breakpoints"] = []
 
     sysbp_raw_list = []
     softbp_raw_list = []
@@ -332,6 +548,7 @@ def parse_cape_options(opts_str: str, rule: dict):
             key, val = part.split("=", 1)
             key = key.strip()
             val = val.strip()
+            key = OPTION_ALIASES.get(key, key)
 
             if key == "count":
                 rule["global_options"]["count"] = val
@@ -367,8 +584,15 @@ def parse_cape_options(opts_str: str, rule: dict):
                 softbp_action_raw_list = [
                     t.strip() for t in val.split("|") if t.strip()
                 ]
+            elif key in EXTRA_BOOL_KEYS:
+                rule["global_options"][key] = val == "1"
+            elif key in EXTRA_ENTRY_KEYS:
+                rule["global_options"][key] = val
             else:
-                m = re.match(r"^(bp|br|action|hc)(\d)$", key)
+                m = re.match(
+                    r"^(bp|br|action|hc|bpva|count|dumptype|typestring|instruction|instr)(\d)$",
+                    key,
+                )
                 if m:
                     prefix = m.group(1)
                     idx = int(m.group(2))
@@ -391,9 +615,18 @@ def parse_cape_options(opts_str: str, rule: dict):
                                 bp["action_param"] = ""
                         elif prefix == "hc":
                             bp["hc"] = val
+                        elif prefix == "bpva":
+                            bp["bpva"] = val == "1"
+                        elif prefix == "instruction":
+                            bp["instr"] = val
+                        else:
+                            bp[prefix] = val
         else:
             flag = part.strip()
-            if flag == "clear":
+            flag = OPTION_ALIASES.get(flag, flag)
+            if flag in EXTRA_BOOL_KEYS:
+                rule["global_options"][flag] = True
+            elif flag == "clear":
                 rule["global_options"]["clear"] = True
             elif flag == "log-exceptions":
                 rule["global_options"]["log-exceptions"] = True
@@ -421,7 +654,7 @@ def parse_cape_options(opts_str: str, rule: dict):
                 assigned = True
                 break
         if not assigned:
-            pass
+            rule["dropped_breakpoints"].append(f"sysbp={sysbp_val}")
 
     for i, softbp_val in enumerate(softbp_raw_list):
         target, off_type, offset = parse_bp_target_value(softbp_val)
@@ -449,7 +682,10 @@ def parse_cape_options(opts_str: str, rule: dict):
                 assigned = True
                 break
         if not assigned:
-            pass
+            entry = f"bp={softbp_val}"
+            if action_val:
+                entry += f" (action={action_val}{':' + action_param if action_param else ''})"
+            rule["dropped_breakpoints"].append(entry)
 
 
 def import_yara_file(file_content: str):
@@ -511,35 +747,9 @@ def import_yara_file(file_content: str):
                 "hash": "",
                 "strings": [],
                 "condition": [],
-                "global_options": {
-                    "clear": False,
-                    "count": "0",
-                    "dump-limit": "10",
-                    "log-exceptions": False,
-                    "no-stealth": False,
-                    "force-sleepskip": False,
-                    "full-logs": False,
-                    "ntdll-protect": False,
-                    "hook-protect": False,
-                    "exclude-apis": "",
-                    "include-apis": "",
-                    "sysbpmode": "",
-                    "softbpmode": "",
-                    "dumpsize": "",
-                },
-                "breakpoints": [
-                    {
-                        "enabled": False,
-                        "bp_type": "bp",
-                        "target": "",
-                        "offset_type": "start",
-                        "offset": "0",
-                        "action": "",
-                        "action_param": "",
-                        "hc": "1",
-                    }
-                    for _ in range(4)
-                ],
+                "global_options": default_global_options(),
+                "breakpoints": default_breakpoints(),
+                "dropped_breakpoints": [],
             }
             rules.append(current_rule)
             state = "INSIDE"
@@ -703,14 +913,57 @@ class CapeYaraBuilderApp(tk.Tk):
         self.parsed_tokens = []
         self.parsed_total_len = 0
 
+        # Bytes each pattern actually matched during the last sample scan,
+        # keyed by string name: {"$pat_1": [(file_offset, matched_bytes), ...]}
+        self.match_data = {}
+
+        # Pending debounced refresh, and the last document we handed to yara
+        self._update_job = None
+        self._last_validated_source = None
+        self._last_compile_warnings = []
+
+        # Byte Explorer cells are reused across refreshes: [(Button, ToolTip), ...]
+        self._explorer_cells = []
+        self._explorer_message = None
+
+        # Undo/redo stacks of full-state snapshots. Must exist before build_ui,
+        # since building the first rule already triggers a refresh.
+        self._undo_stack = []
+        self._redo_stack = []
+        self._suspend_history = True
+        self._last_history_key = None
+
+        # One-shot banner shown in the validation console until the first edit
+        self._session_notice = None
+
         # Configure styles
         self.setup_styles()
 
         # Build UI layout
         self.build_ui()
 
-        # Add initial blank rule
+        # Add initial blank rule, then let the autosaved session replace it
         self.add_new_rule(initial=True)
+        restored = self.load_session()
+
+        # Baseline snapshot: whatever we start from is the state undo returns to
+        self._suspend_history = False
+        self._undo_stack = [self.snapshot_state()]
+        self._redo_stack = []
+        self.update_history_buttons()
+
+        if restored:
+            # Sticky until the first real edit - any refresh rewrites the console
+            self._session_notice = (
+                f"[*] Restored autosaved session from {restored} "
+                f"({len(self.rules)} rule(s)). Use 'Discard Session' to start clean."
+            )
+            self.run_validation()
+
+        self.bind("<Control-z>", self.undo)
+        self.bind("<Control-y>", self.redo)
+        self.bind("<Control-Shift-Z>", self.redo)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # Bind mouse wheel recursively
         self.bind_mouse_wheel()
@@ -802,21 +1055,24 @@ class CapeYaraBuilderApp(tk.Tk):
         self.option_add("*TCombobox*Listbox.selectForeground", BG_MAIN)
         self.option_add("*TCombobox*Listbox.font", FONT_UI)
 
+    def on_main_mouse_wheel(self, event):
+        # Scroll main canvas
+        self.main_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def bind_mouse_wheel(self):
-        def on_mouse_wheel(event):
-            # Scroll main canvas
-            self.main_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        """Walk the tree once at start-up. Widgets created later (byte cells) bind
+        on_main_mouse_wheel themselves rather than triggering another full walk."""
 
         def bind_widget(widget):
             # Skip scroll hijacking on text/listboxes
             if isinstance(widget, (tk.Text, tk.Listbox)):
                 return
-            widget.bind("<MouseWheel>", on_mouse_wheel)
+            widget.bind("<MouseWheel>", self.on_main_mouse_wheel)
             for child in widget.winfo_children():
                 bind_widget(child)
 
         bind_widget(self.main_scroll_frame)
-        self.main_canvas.bind("<MouseWheel>", on_mouse_wheel)
+        self.main_canvas.bind("<MouseWheel>", self.on_main_mouse_wheel)
 
     def build_ui(self):
         # Main scrollable canvas container
@@ -876,6 +1132,31 @@ class CapeYaraBuilderApp(tk.Tk):
             top_frame, text="Load File", command=self.load_from_file
         )
         load_rule_btn.pack(side=tk.LEFT, padx=3)
+
+        ttk.Separator(top_frame, orient="vertical").pack(
+            side=tk.LEFT, fill=tk.Y, padx=8, pady=2
+        )
+
+        self.undo_btn = ttk.Button(
+            top_frame, text="Undo", width=6, command=self.undo, state=tk.DISABLED
+        )
+        self.undo_btn.pack(side=tk.LEFT, padx=3)
+        ToolTip(self.undo_btn, "Undo the last edit (Ctrl+Z).")
+
+        self.redo_btn = ttk.Button(
+            top_frame, text="Redo", width=6, command=self.redo, state=tk.DISABLED
+        )
+        self.redo_btn.pack(side=tk.LEFT, padx=3)
+        ToolTip(self.redo_btn, "Redo (Ctrl+Y or Ctrl+Shift+Z).")
+
+        discard_btn = ttk.Button(
+            top_frame, text="Discard Session", command=self.discard_session
+        )
+        discard_btn.pack(side=tk.LEFT, padx=(12, 3))
+        ToolTip(
+            discard_btn,
+            "Delete the autosaved session and start over from one blank rule.",
+        )
 
         # Columns container (Exactly 2 columns now)
         main_paned = ttk.Frame(self.main_scroll_frame, padding=5)
@@ -1002,6 +1283,13 @@ class CapeYaraBuilderApp(tk.Tk):
             ToolTip(cb, help_text)
             row += 1
 
+        def add_section(title):
+            nonlocal row
+            ttk.Label(
+                scroll_frame, text=title, foreground=ACCENT_RED, font=FONT_BOLD
+            ).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=(12, 2))
+            row += 1
+
         def add_entry(label, var, help_text):
             nonlocal row
             lbl = ttk.Label(scroll_frame, text=label, foreground=FG_SECONDARY)
@@ -1103,6 +1391,21 @@ class CapeYaraBuilderApp(tk.Tk):
             self.opt_include_apis,
             "Colon-separated list of APIs to strictly monitor (reduces noise).",
         )
+
+        self.opt_extra_bools = {}
+        self.opt_extra_entries = {}
+
+        for group_title, items in EXTRA_OPTION_GROUPS:
+            add_section(group_title)
+            for kind, key, label, help_text in items:
+                if kind == "bool":
+                    var = tk.BooleanVar(value=False)
+                    self.opt_extra_bools[key] = var
+                    add_check(label, var, help_text)
+                else:
+                    var = tk.StringVar(value="")
+                    self.opt_extra_entries[key] = var
+                    add_entry(label, var, help_text)
 
     def build_strings_panel(self, parent):
         frame = ttk.LabelFrame(
@@ -1356,6 +1659,7 @@ class CapeYaraBuilderApp(tk.Tk):
         self.preview_text.bind("<Control-v>", self.on_preview_paste)
         self.preview_text.bind("<Control-V>", self.on_preview_paste)
         self.preview_text.bind("<KeyRelease>", lambda e: self.update_line_numbers())
+        self.preview_text.bind("<Key>", self.on_preview_key)
 
         btn_frame = ttk.Frame(frame, padding=5)
         btn_frame.pack(fill=tk.X, side=tk.TOP)
@@ -1372,6 +1676,15 @@ class CapeYaraBuilderApp(tk.Tk):
             btn_frame, text="Save to File (.yar)", command=self.save_to_file
         )
         save_btn.pack(side=tk.LEFT, padx=5)
+
+        scan_btn = ttk.Button(
+            btn_frame, text="Scan Sample...", command=self.scan_sample
+        )
+        scan_btn.pack(side=tk.LEFT, padx=5)
+        ToolTip(
+            scan_btn,
+            "Run this rule document against a file and report where each pattern matched.",
+        )
 
     def build_breakpoints_panel(self, parent):
         frame = ttk.LabelFrame(parent, text="Debugger Breakpoints", padding=8)
@@ -1397,6 +1710,11 @@ class CapeYaraBuilderApp(tk.Tk):
             action_var = tk.StringVar(value="")
             action_param_var = tk.StringVar(value="")
             hc_var = tk.StringVar(value="1")
+            bpva_var = tk.BooleanVar(value=False)
+            count_var = tk.StringVar(value="")
+            dumptype_var = tk.StringVar(value="")
+            typestring_var = tk.StringVar(value="")
+            instr_var = tk.StringVar(value="")
 
             # Row 0: Enable Breakpoint
             chk = ttk.Checkbutton(
@@ -1411,10 +1729,13 @@ class CapeYaraBuilderApp(tk.Tk):
             ttk.Label(bp_tab, text="Breakpoint Type:", foreground=FG_SECONDARY).grid(
                 row=1, column=0, sticky=tk.W, pady=3
             )
+            # capemon only parses br0/br1 - offering br on slots 2/3 yields a
+            # breakpoint it silently ignores.
+            type_values = ["bp", "br", "sysbp", "softbp"] if i < 2 else ["bp", "sysbp", "softbp"]
             type_combo = ttk.Combobox(
                 bp_tab,
                 textvariable=bp_type_var,
-                values=["bp", "br", "sysbp", "softbp"],
+                values=type_values,
                 width=15,
                 state="readonly",
             )
@@ -1531,6 +1852,68 @@ class CapeYaraBuilderApp(tk.Tk):
             hc_entry.grid(row=7, column=1, sticky=tk.W, pady=3, padx=2)
             hc_entry.bind("<KeyRelease>", self.trigger_update)
 
+            # Row 8: Slot-indexed options - only meaningful for bp/br slots, since
+            # sysbp and softbp are emitted as combined colon-lists without an index.
+            adv_frame = ttk.Frame(bp_tab)
+            adv_frame.grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=3)
+
+            bpva_cb = ttk.Checkbutton(
+                adv_frame,
+                text=f"Target is a virtual address (bpva{i})",
+                variable=bpva_var,
+                command=self.trigger_update,
+            )
+            bpva_cb.grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=2)
+            ToolTip(
+                bpva_cb,
+                "Interpret the target as an absolute virtual address instead of a module-relative offset.",
+            )
+
+            def add_adv_entry(row, label, var, help_text, frame=adv_frame):
+                lbl = ttk.Label(frame, text=label, foreground=FG_SECONDARY)
+                lbl.grid(row=row, column=0, sticky=tk.W, pady=2)
+                ToolTip(lbl, help_text)
+                ent = tk.Entry(
+                    frame,
+                    textvariable=var,
+                    bg=BG_INPUT,
+                    fg=FG_PRIMARY,
+                    disabledbackground=BG_MAIN,
+                    disabledforeground=FG_SECONDARY,
+                    insertbackground=FG_PRIMARY,
+                    relief="solid",
+                    bd=1,
+                    font=FONT_UI,
+                    width=18,
+                )
+                ent.grid(row=row, column=1, sticky=tk.W, pady=2, padx=2)
+                ent.bind("<KeyRelease>", self.trigger_update)
+
+            add_adv_entry(
+                1,
+                f"Step Limit (count{i}):",
+                count_var,
+                "Instruction step limit for this breakpoint's trace. This is NOT the hit count.",
+            )
+            add_adv_entry(
+                2,
+                f"Dump Type (dumptype{i}):",
+                dumptype_var,
+                "Numeric dump type applied to payloads dumped by this breakpoint.",
+            )
+            add_adv_entry(
+                3,
+                f"Type String (typestring{i}):",
+                typestring_var,
+                "Label recorded against payloads dumped by this breakpoint.",
+            )
+            add_adv_entry(
+                4,
+                f"Instruction (instr{i}):",
+                instr_var,
+                "Break when this instruction is stepped over (e.g. 'rdtsc').",
+            )
+
             self.bp_configs.append(
                 {
                     "enabled": enabled_var,
@@ -1541,6 +1924,11 @@ class CapeYaraBuilderApp(tk.Tk):
                     "action": action_var,
                     "action_param": action_param_var,
                     "hc": hc_var,
+                    "bpva": bpva_var,
+                    "count": count_var,
+                    "dumptype": dumptype_var,
+                    "typestring": typestring_var,
+                    "instr": instr_var,
                     "target_combo": target_combo,
                     "param_frame": param_frame,
                     "param_lbl": param_lbl,
@@ -1549,6 +1937,7 @@ class CapeYaraBuilderApp(tk.Tk):
                     "action_combo": action_combo,
                     "hc_lbl": hc_lbl,
                     "hc_entry": hc_entry,
+                    "adv_frame": adv_frame,
                 }
             )
 
@@ -1603,6 +1992,21 @@ class CapeYaraBuilderApp(tk.Tk):
             bd=1,
         )
         both_legend.pack(side=tk.LEFT, padx=5)
+
+        scan_legend = tk.Label(
+            ctrl_frame,
+            text=" Scan-resolved ",
+            bg="#78350f",
+            fg="#fde68a",
+            font=("Segoe UI", 8, "bold"),
+            relief="solid",
+            bd=1,
+        )
+        scan_legend.pack(side=tk.LEFT, padx=5)
+        ToolTip(
+            scan_legend,
+            "After 'Scan Sample...', wildcard cells show the byte the sample actually had there.",
+        )
 
         instructions = ttk.Label(
             frame,
@@ -1674,18 +2078,21 @@ class CapeYaraBuilderApp(tk.Tk):
             cfg["param_frame"].grid_remove()
             cfg["hc_lbl"].grid_remove()
             cfg["hc_entry"].grid_remove()
+            cfg["adv_frame"].grid_remove()
         elif bp_type == "softbp":
             # Show action, hide hit count inputs
             cfg["action_lbl"].grid(row=5, column=0, sticky=tk.W, pady=3)
             cfg["action_combo"].grid(row=5, column=1, sticky=tk.W, pady=3, padx=2)
             cfg["hc_lbl"].grid_remove()
             cfg["hc_entry"].grid_remove()
+            cfg["adv_frame"].grid_remove()
         else:
             # Show action and hit count inputs
             cfg["action_lbl"].grid(row=5, column=0, sticky=tk.W, pady=3)
             cfg["action_combo"].grid(row=5, column=1, sticky=tk.W, pady=3, padx=2)
             cfg["hc_lbl"].grid(row=7, column=0, sticky=tk.W, pady=3)
             cfg["hc_entry"].grid(row=7, column=1, sticky=tk.W, pady=3, padx=2)
+            cfg["adv_frame"].grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=3)
 
         if bp_type != "sysbp":
             # Handle action parameter visibility
@@ -1734,35 +2141,9 @@ class CapeYaraBuilderApp(tk.Tk):
             "hash": "",
             "strings": [],
             "condition": "all of them",
-            "global_options": {
-                "clear": False,
-                "count": "0",
-                "dump-limit": "10",
-                "log-exceptions": False,
-                "no-stealth": False,
-                "force-sleepskip": False,
-                "full-logs": False,
-                "ntdll-protect": False,
-                "hook-protect": False,
-                "exclude-apis": "",
-                "include-apis": "",
-                "sysbpmode": "",
-                "softbpmode": "",
-                "dumpsize": "",
-            },
-            "breakpoints": [
-                {
-                    "enabled": False,
-                    "bp_type": "bp",
-                    "target": "",
-                    "offset_type": "start",
-                    "offset": "0",
-                    "action": "",
-                    "action_param": "",
-                    "hc": "1",
-                }
-                for _ in range(4)
-            ],
+            "global_options": default_global_options(),
+            "breakpoints": default_breakpoints(),
+            "dropped_breakpoints": [],
         }
 
         if initial:
@@ -1867,21 +2248,28 @@ class CapeYaraBuilderApp(tk.Tk):
         opts["softbpmode"] = self.opt_softbpmode.get().strip()
         opts["dumpsize"] = self.opt_dumpsize.get().strip()
 
+        for key, var in self.opt_extra_bools.items():
+            opts[key] = var.get()
+        for key, var in self.opt_extra_entries.items():
+            opts[key] = var.get().strip()
+
         # Breakpoints
         rule["breakpoints"] = []
         for cfg in self.bp_configs:
-            rule["breakpoints"].append(
-                {
-                    "enabled": cfg["enabled"].get(),
-                    "bp_type": cfg["bp_type"].get(),
-                    "target": cfg["target"].get().strip(),
-                    "offset_type": cfg["offset_type"].get(),
-                    "offset": cfg["offset"].get().strip(),
-                    "action": cfg["action"].get().strip(),
-                    "action_param": cfg["action_param"].get().strip(),
-                    "hc": cfg["hc"].get().strip(),
-                }
-            )
+            bp_data = {
+                "enabled": cfg["enabled"].get(),
+                "bp_type": cfg["bp_type"].get(),
+                "target": cfg["target"].get().strip(),
+                "offset_type": cfg["offset_type"].get(),
+                "offset": cfg["offset"].get().strip(),
+                "action": cfg["action"].get().strip(),
+                "action_param": cfg["action_param"].get().strip(),
+                "hc": cfg["hc"].get().strip(),
+                "bpva": cfg["bpva"].get(),
+            }
+            for opt_key in BP_INDEXED_ENTRY_KEYS:
+                bp_data[opt_key] = cfg[opt_key].get().strip()
+            rule["breakpoints"].append(bp_data)
 
         rule["condition"] = self.condition_text.get("1.0", tk.END).strip()
 
@@ -2081,6 +2469,11 @@ class CapeYaraBuilderApp(tk.Tk):
         self.opt_softbpmode.set(opts.get("softbpmode", ""))
         self.opt_dumpsize.set(opts.get("dumpsize", ""))
 
+        for key, var in self.opt_extra_bools.items():
+            var.set(opts.get(key, False))
+        for key, var in self.opt_extra_entries.items():
+            var.set(opts.get(key, ""))
+
         string_names = [s[0] for s in self.strings]
 
         # Load Breakpoints
@@ -2100,11 +2493,14 @@ class CapeYaraBuilderApp(tk.Tk):
             cfg["action"].set(bp_data["action"])
             cfg["action_param"].set(bp_data.get("action_param", ""))
             cfg["hc"].set(bp_data["hc"])
+            cfg["bpva"].set(bp_data.get("bpva", False))
+            for opt_key in BP_INDEXED_ENTRY_KEYS:
+                cfg[opt_key].set(bp_data.get(opt_key, ""))
 
             self.on_action_change(bidx)
 
-        self.rebuild_byte_explorer()
-        self.trigger_update()
+        # Switching rules must land before the preview is searched for the highlight
+        self.apply_update()
         self.scroll_to_active_rule_in_preview()
 
     def scroll_to_active_rule_in_preview(self):
@@ -2150,9 +2546,237 @@ class CapeYaraBuilderApp(tk.Tk):
     # String Editor Handlers
     # ---------------------------------------------------------------------------
     def trigger_update(self, event=None):
+        """Schedule a refresh. Rapid edits coalesce into a single pass, so typing
+        does not regenerate the document, recompile it and rebuild every byte cell
+        once per keystroke. Call flush_updates() before reading derived state."""
+        if self._update_job is not None:
+            self.after_cancel(self._update_job)
+        self._update_job = self.after(UPDATE_DELAY_MS, self.apply_update)
+
+    def apply_update(self):
+        # Cancel any job still queued, otherwise calling this directly leaves an
+        # orphaned timer that fires a second, redundant refresh later.
+        if self._update_job is not None:
+            self.after_cancel(self._update_job)
+            self._update_job = None
         self.update_yara_preview()
+        # Before run_validation, so retiring the session banner takes effect in the
+        # console this pass rather than the next one.
+        self.record_history()
         self.run_validation()
         self.rebuild_byte_explorer()
+
+    def flush_updates(self):
+        """Run a pending refresh now, so the preview reflects the current state."""
+        if self._update_job is not None:
+            self.after_cancel(self._update_job)
+            self._update_job = None
+            self.apply_update()
+
+    # ---------------------------------------------------------------------------
+    # Undo / Redo history and session persistence
+    # ---------------------------------------------------------------------------
+    def state_key(self):
+        """Fingerprint of the live state. Cheap enough to run on every refresh, and
+        lets us skip the deepcopy entirely when a refresh changed nothing."""
+        return json.dumps(
+            {"selected": self.selected_rule_idx, "rules": self.rules},
+            sort_keys=True,
+            default=str,
+        )
+
+    def snapshot_state(self):
+        """The full editable state: every rule plus which one is selected."""
+        self.save_current_rule_state()
+        self._last_history_key = self.state_key()
+        return {
+            "selected": self.selected_rule_idx,
+            "rules": copy.deepcopy(self.rules),
+        }
+
+    def record_history(self):
+        """Called once per coalesced refresh, so a burst of typing is one undo step."""
+        if self._suspend_history:
+            return
+
+        self.save_current_rule_state()
+        key = self.state_key()
+        if key == self._last_history_key:
+            return  # this refresh changed nothing worth remembering
+        self._last_history_key = key
+        self._session_notice = None  # first real edit retires the restore banner
+
+        self._undo_stack.append(
+            {"selected": self.selected_rule_idx, "rules": copy.deepcopy(self.rules)}
+        )
+        if len(self._undo_stack) > HISTORY_LIMIT:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self.update_history_buttons()
+        self.save_session()
+
+    def restore_snapshot(self, snap):
+        self.rules = copy.deepcopy(snap["rules"])
+        self.selected_rule_idx = max(0, min(snap["selected"], len(self.rules) - 1))
+
+        self._suspend_history = True
+        try:
+            self.sync_rule_combobox()
+            self.load_rule_state(self.selected_rule_idx)
+        finally:
+            self._suspend_history = False
+
+        # Otherwise the next refresh would compare against the pre-undo state
+        self._last_history_key = self.state_key()
+
+    def undo(self, event=None):
+        self.flush_updates()
+        if len(self._undo_stack) < 2:
+            return "break"
+        self._redo_stack.append(self._undo_stack.pop())
+        self.restore_snapshot(self._undo_stack[-1])
+        self.update_history_buttons()
+        self.save_session()
+        return "break"
+
+    def redo(self, event=None):
+        self.flush_updates()
+        if not self._redo_stack:
+            return "break"
+        snap = self._redo_stack.pop()
+        self._undo_stack.append(snap)
+        self.restore_snapshot(snap)
+        self.update_history_buttons()
+        self.save_session()
+        return "break"
+
+    def update_history_buttons(self):
+        self.undo_btn.configure(
+            state=tk.NORMAL if len(self._undo_stack) > 1 else tk.DISABLED
+        )
+        self.redo_btn.configure(
+            state=tk.NORMAL if self._redo_stack else tk.DISABLED
+        )
+
+    def save_session(self):
+        path = session_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = {
+                "version": SESSION_VERSION,
+                "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "selected": self.selected_rule_idx,
+                "rules": self.rules,
+            }
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=1, default=str)
+            os.replace(tmp, path)
+        except OSError:
+            # Autosave is a convenience; a failure here must never block editing.
+            pass
+
+    def load_session(self):
+        """Restore the last session. Returns the saved timestamp, or None."""
+        path = session_path()
+        if not os.path.isfile(path):
+            return None
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError):
+            return None
+
+        if payload.get("version") != SESSION_VERSION:
+            return None
+        rules = payload.get("rules")
+        if not isinstance(rules, list) or not rules:
+            return None
+
+        for rule in rules:
+            if not isinstance(rule, dict):
+                return None
+
+            # JSON turns the string tuples into lists; put them back.
+            rule["strings"] = [tuple(s) for s in rule.get("strings", [])]
+
+            for key, default in (
+                ("name", "Rule_1"),
+                ("author", ""),
+                ("description", ""),
+                ("hash", ""),
+                ("condition", "all of them"),
+            ):
+                rule.setdefault(key, default)
+            rule.setdefault("dropped_breakpoints", [])
+
+            merged = default_global_options()
+            merged.update(rule.get("global_options", {}))
+            rule["global_options"] = merged
+
+            # Normalise to exactly 4 fully-populated slots - load_rule_state indexes
+            # bp_configs by position, so a short or long list would break it.
+            slots = default_breakpoints()
+            for i, saved in enumerate(rule.get("breakpoints", [])[:4]):
+                if isinstance(saved, dict):
+                    slots[i].update(saved)
+            rule["breakpoints"] = slots
+
+        self.rules = rules
+        self.selected_rule_idx = max(0, min(payload.get("selected", 0), len(rules) - 1))
+
+        self._suspend_history = True
+        try:
+            self.sync_rule_combobox()
+            self.load_rule_state(self.selected_rule_idx)
+        finally:
+            self._suspend_history = False
+
+        return payload.get("saved", "an earlier run")
+
+    def discard_session(self):
+        if not messagebox.askyesno(
+            "Discard Session",
+            "Delete the autosaved session and start from a single blank rule?\n\n"
+            "Anything you have not saved to a .yar file will be lost.",
+        ):
+            return
+
+        try:
+            os.remove(session_path())
+        except OSError:
+            pass
+
+        self._suspend_history = True
+        try:
+            self.rules = []
+            self.selected_rule_idx = 0
+            self.add_new_rule(initial=True)
+        finally:
+            self._suspend_history = False
+
+        self._undo_stack = [self.snapshot_state()]
+        self._redo_stack = []
+        self.update_history_buttons()
+
+    def on_close(self):
+        """Make sure a pending edit reaches the autosave before the window goes."""
+        self.flush_updates()
+        self.save_session()
+        self.destroy()
+
+    def destroy(self):
+        # A queued refresh would fire into a dead interpreter and raise
+        # 'invalid command name ...apply_update' on the way out.
+        job = getattr(self, "_update_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._update_job = None
+        super().destroy()
 
     def update_checkbox_states(self, val):
         pass
@@ -2331,7 +2955,7 @@ class CapeYaraBuilderApp(tk.Tk):
             if config["action"].get() == "dump":
                 config["param_combo"]["values"] = REGISTERS + string_names
 
-        self.rebuild_byte_explorer()
+        # trigger_update rebuilds the explorer; no need to do it twice per keystroke
         self.trigger_update()
 
     def on_bytes_focus_out(self, event=None):
@@ -2395,7 +3019,7 @@ class CapeYaraBuilderApp(tk.Tk):
     def open_yarg_dialog(self):
         dlg = tk.Toplevel(self)
         dlg.title("Generate Pattern from Code")
-        dlg.geometry("760x560")
+        dlg.geometry("840x700")
         dlg.configure(bg=BG_MAIN)
         dlg.transient(self)
         dlg.grab_set()
@@ -2414,13 +3038,34 @@ class CapeYaraBuilderApp(tk.Tk):
             "Keep last 2 bytes": 2,
         }
         offset_var = tk.StringVar(value="Keep last byte")
+        mode_var = tk.StringVar(value="hex")
 
+        mode_frame = ttk.Frame(dlg, padding=(10, 10, 10, 0))
+        mode_frame.pack(fill=tk.X)
+        ttk.Label(mode_frame, text="Source:", foreground=FG_SECONDARY).pack(side=tk.LEFT)
+        for mode_label, mode_value in (
+            ("Hex bytes", "hex"),
+            ("PE file", "file"),
+            ("IDA function", "ida"),
+        ):
+            ttk.Radiobutton(
+                mode_frame,
+                text=mode_label,
+                value=mode_value,
+                variable=mode_var,
+                command=lambda: switch_mode(),
+            ).pack(side=tk.LEFT, padx=6)
+
+        input_container = ttk.Frame(dlg, padding=(10, 6))
+        input_container.pack(fill=tk.X)
+
+        # --- Mode 1: raw hex bytes
+        hex_frame = ttk.Frame(input_container)
         ttk.Label(
-            dlg, text="Instruction bytes:", foreground=FG_SECONDARY, background=BG_MAIN
-        ).pack(anchor=tk.W, padx=10, pady=(10, 2))
-
+            hex_frame, text="Instruction bytes:", foreground=FG_SECONDARY
+        ).pack(anchor=tk.W, pady=(0, 2))
         input_text = tk.Text(
-            dlg,
+            hex_frame,
             height=4,
             bg=BG_INPUT,
             fg=FG_PRIMARY,
@@ -2430,7 +3075,102 @@ class CapeYaraBuilderApp(tk.Tk):
             font=FONT_CODE,
             wrap=tk.WORD,
         )
-        input_text.pack(fill=tk.X, padx=10)
+        input_text.pack(fill=tk.X)
+
+        def themed_entry(parent, var, width=20):
+            ent = tk.Entry(
+                parent,
+                textvariable=var,
+                bg=BG_INPUT,
+                fg=FG_PRIMARY,
+                insertbackground=FG_PRIMARY,
+                relief="solid",
+                bd=1,
+                font=FONT_CODE,
+                width=width,
+            )
+            ent.bind("<KeyRelease>", lambda e: do_decode())
+            return ent
+
+        # --- Mode 2: PE file at an offset or RVA
+        file_frame = ttk.Frame(input_container)
+        path_var = tk.StringVar()
+        loc_kind_var = tk.StringVar(value="offset")
+        loc_var = tk.StringVar(value="0x1000")
+        size_var = tk.StringVar(value="64")
+
+        prow = ttk.Frame(file_frame)
+        prow.pack(fill=tk.X, pady=2)
+        ttk.Label(prow, text="PE file:", foreground=FG_SECONDARY, width=9).pack(
+            side=tk.LEFT
+        )
+        themed_entry(prow, path_var, width=60).pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+
+        def browse_pe():
+            chosen = filedialog.askopenfilename(
+                title="Select a PE file",
+                filetypes=[("Executables", "*.exe;*.dll;*.sys;*.bin"), ("All files", "*.*")],
+                parent=dlg,
+            )
+            if chosen:
+                path_var.set(chosen)
+                do_decode()
+
+        ttk.Button(prow, text="Browse...", command=browse_pe).pack(side=tk.LEFT, padx=4)
+
+        lrow = ttk.Frame(file_frame)
+        lrow.pack(fill=tk.X, pady=2)
+        ttk.Label(lrow, text="Locate:", foreground=FG_SECONDARY, width=9).pack(
+            side=tk.LEFT
+        )
+        ttk.Radiobutton(
+            lrow,
+            text="File offset",
+            value="offset",
+            variable=loc_kind_var,
+            command=lambda: do_decode(),
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            lrow,
+            text="RVA",
+            value="rva",
+            variable=loc_kind_var,
+            command=lambda: do_decode(),
+        ).pack(side=tk.LEFT, padx=(4, 10))
+        themed_entry(lrow, loc_var, width=14).pack(side=tk.LEFT)
+        ttk.Label(lrow, text="  Size (bytes):", foreground=FG_SECONDARY).pack(
+            side=tk.LEFT
+        )
+        themed_entry(lrow, size_var, width=8).pack(side=tk.LEFT, padx=4)
+
+        # --- Mode 3: IDA function via MCP
+        ida_frame = ttk.Frame(input_container)
+        ida_var = tk.StringVar()
+        irow = ttk.Frame(ida_frame)
+        irow.pack(fill=tk.X, pady=2)
+        ttk.Label(irow, text="Function:", foreground=FG_SECONDARY, width=9).pack(
+            side=tk.LEFT
+        )
+        ida_entry = themed_entry(irow, ida_var, width=36)
+        ida_entry.pack(side=tk.LEFT)
+        ttk.Label(
+            ida_frame,
+            text="Name or hex address, e.g. encrypt_data or 0x14002a1e0. "
+            "Requires IDA open with the MCP plugin on 127.0.0.1:13337.",
+            foreground=FG_SECONDARY,
+            font=("Segoe UI", 8),
+            wraplength=760,
+        ).pack(anchor=tk.W, pady=(2, 0))
+
+        mode_frames = {"hex": hex_frame, "file": file_frame, "ida": ida_frame}
+
+        def switch_mode():
+            for frame in mode_frames.values():
+                frame.pack_forget()
+            mode_frames[mode_var.get()].pack(fill=tk.X)
+            do_decode()
 
         opt_frame = ttk.Frame(dlg, padding=(10, 6))
         opt_frame.pack(fill=tk.X)
@@ -2499,7 +3239,25 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         pattern_text.pack(fill=tk.X, padx=10)
 
-        state = {"pattern": ""}
+        state = {"pattern": "", "blocks": [], "threshold": 0}
+
+        def write_instrs(instrs, indent=""):
+            for instr in instrs:
+                raw = " ".join(f"{b:02X}" for b in instr.raw)
+                decode_text.insert(
+                    tk.END,
+                    f"{indent}{instr.offset:4d}  {instr.length:2d}  {raw:<26}  "
+                    f"{' '.join(instr.tokens)}\n",
+                )
+
+        def parse_int_field(var, label):
+            raw = var.get().strip()
+            if not raw:
+                raise ValueError(f"{label} is empty")
+            try:
+                return int(raw, 0)
+            except ValueError:
+                raise ValueError(f"{label} '{raw}' is not a number")
 
         def do_decode(event=None):
             opts = YargOptions(
@@ -2509,22 +3267,55 @@ class CapeYaraBuilderApp(tk.Tk):
             decode_text.delete("1.0", tk.END)
             pattern_text.delete("1.0", tk.END)
             state["pattern"] = ""
+            state["blocks"] = []
+            state["threshold"] = 0
 
+            mode = mode_var.get()
             try:
-                pattern, instrs, warnings = generate(
-                    input_text.get("1.0", tk.END), opts
-                )
-            except ValueError as exc:
+                if mode == "hex":
+                    pattern, instrs, warnings = generate(
+                        input_text.get("1.0", tk.END), opts
+                    )
+                elif mode == "file":
+                    if not path_var.get().strip():
+                        return
+                    loc = parse_int_field(loc_var, "Location")
+                    size = parse_int_field(size_var, "Size")
+                    kwargs = {"size": size}
+                    kwargs["rva" if loc_kind_var.get() == "rva" else "offset"] = loc
+                    pattern, instrs, warnings = generate_from_file(
+                        path_var.get().strip(), opts, **kwargs
+                    )
+                else:
+                    if not ida_var.get().strip():
+                        return
+                    blocks, threshold, warnings = generate_from_ida(
+                        ida_var.get().strip(), opts
+                    )
+                    state["blocks"] = blocks
+                    state["threshold"] = threshold
+                    for idx, blk in enumerate(blocks):
+                        decode_text.insert(
+                            tk.END, f"$block_{idx}  @ 0x{blk['start']:X}\n"
+                        )
+                        write_instrs(blk["instrs"], indent="   ")
+                        decode_text.insert(tk.END, f"   => {blk['pattern']}\n\n")
+                    for msg in warnings:
+                        decode_text.insert(tk.END, f"[!] {msg}\n", "warn")
+                    pattern_text.insert(
+                        tk.END,
+                        f"{len(blocks)} block pattern(s), condition: "
+                        f"{threshold} of ($block_*)",
+                    )
+                    return
+            except (ValueError, OSError) as exc:
+                decode_text.insert(tk.END, f"[!] {exc}\n", "err")
+                return
+            except IdaUnavailable as exc:
                 decode_text.insert(tk.END, f"[!] {exc}\n", "err")
                 return
 
-            for instr in instrs:
-                raw = " ".join(f"{b:02X}" for b in instr.raw)
-                decode_text.insert(
-                    tk.END,
-                    f"{instr.offset:4d}  {instr.length:2d}  {raw:<26}  "
-                    f"{' '.join(instr.tokens)}\n",
-                )
+            write_instrs(instrs)
             for msg in warnings:
                 decode_text.insert(tk.END, f"[!] {msg}\n", "warn")
 
@@ -2534,7 +3325,37 @@ class CapeYaraBuilderApp(tk.Tk):
         btn_frame = ttk.Frame(dlg, padding=10)
         btn_frame.pack(fill=tk.X)
 
+        def new_bytes_string(name, pattern):
+            return (
+                name,
+                f"{{{pattern}}}",
+                True,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+            )
+
         def do_insert():
+            if state["blocks"]:
+                base = len(self.strings)
+                for idx, blk in enumerate(state["blocks"]):
+                    self.strings.append(
+                        new_bytes_string(f"$block_{base + idx}", blk["pattern"])
+                    )
+                self.condition_text.delete("1.0", tk.END)
+                self.condition_text.insert(
+                    "1.0", f"{state['threshold']} of ($block_*)"
+                )
+                self.on_condition_edit()
+                dlg.destroy()
+                self.sync_strings_listbox_and_select_last()
+                return
+
             if not state["pattern"]:
                 messagebox.showwarning(
                     "Nothing to insert",
@@ -2543,19 +3364,7 @@ class CapeYaraBuilderApp(tk.Tk):
                 )
                 return
             self.strings.append(
-                (
-                    f"$pat_{len(self.strings) + 1}",
-                    f"{{{state['pattern']}}}",
-                    True,
-                    False,
-                    False,
-                    False,
-                    False,
-                    False,
-                    False,
-                    False,
-                    False,
-                )
+                new_bytes_string(f"$pat_{len(self.strings) + 1}", state["pattern"])
             )
             dlg.destroy()
             self.sync_strings_listbox_and_select_last()
@@ -2577,7 +3386,28 @@ class CapeYaraBuilderApp(tk.Tk):
             var.trace_add("write", lambda *_: do_decode())
         off_combo.bind("<<ComboboxSelected>>", do_decode)
         input_text.bind("<KeyRelease>", do_decode)
+
+        switch_mode()
         input_text.focus_set()
+
+        # exposed so the mode inputs can be driven programmatically in tests
+        dlg.yarg_controls = {
+            "mode": mode_var,
+            "hex": input_text,
+            "path": path_var,
+            "loc_kind": loc_kind_var,
+            "loc": loc_var,
+            "size": size_var,
+            "ida": ida_var,
+            "flags": opt_vars,
+            "offset_mode": offset_var,
+            "decode": do_decode,
+            "insert": do_insert,
+            "state": state,
+            "decode_text": decode_text,
+            "pattern_text": pattern_text,
+        }
+        return dlg
 
     def sync_strings_listbox_and_select_last(self):
         self.strings_listbox.delete(0, tk.END)
@@ -2645,7 +3475,6 @@ class CapeYaraBuilderApp(tk.Tk):
                 if config["action"].get() == "dump":
                     config["param_combo"]["values"] = REGISTERS + string_names
 
-            self.rebuild_byte_explorer()
             self.trigger_update()
 
     def move_string_up(self):
@@ -2698,7 +3527,6 @@ class CapeYaraBuilderApp(tk.Tk):
             if config["action"].get() == "dump":
                 config["param_combo"]["values"] = REGISTERS + string_names
 
-        self.rebuild_byte_explorer()
         self.trigger_update()
 
     # ---------------------------------------------------------------------------
@@ -2759,11 +3587,75 @@ class CapeYaraBuilderApp(tk.Tk):
 
         self.trigger_update()
 
-    def rebuild_byte_explorer(self):
+    def clear_byte_explorer(self):
         for w in self.grid_frame.winfo_children():
             w.destroy()
+        self._explorer_cells = []
+        self._explorer_message = None
 
+    def show_explorer_message(self, text, colour):
+        self.clear_byte_explorer()
+        self._explorer_message = ttk.Label(
+            self.grid_frame,
+            text=text,
+            foreground=colour,
+            font=("Segoe UI", 10, "italic"),
+        )
+        self._explorer_message.pack(pady=20, padx=10)
+
+    def render_byte_cells(self, specs):
+        """Reuse the existing cell buttons instead of destroying and recreating them.
+
+        Cell k always represents byte offset k, so only the label, colours and
+        tooltip text ever change - and recreating hundreds of Buttons with fresh
+        ToolTips was the dominant cost of every refresh.
+        """
+        if self._explorer_message is not None:
+            self._explorer_message.destroy()
+            self._explorer_message = None
+
+        cells = self._explorer_cells
+
+        while len(cells) > len(specs):
+            cells.pop()[0].destroy()
+
+        while len(cells) < len(specs):
+            idx = len(cells)
+            btn = tk.Button(
+                self.grid_frame,
+                height=1,
+                relief="solid",
+                bd=1,
+                font=("Consolas", 8),
+                padx=1,
+                pady=0,
+                command=lambda off=idx: self.on_byte_click(off),
+            )
+            btn.bind("<MouseWheel>", self.on_main_mouse_wheel)
+            cells.append((btn, ToolTip(btn, "")))
+
+        cols_limit = 16
+        for idx, (spec, (btn, tip)) in enumerate(zip(specs, cells)):
+            btn.configure(
+                text=spec["label"],
+                width=max(5, len(spec["label"])),
+                bg=spec["bg"],
+                fg=spec["fg"],
+                activebackground=spec["active_bg"],
+                activeforeground=spec["active_fg"],
+            )
+            tip.text = spec["tip"]
+            btn.grid(
+                row=idx // cols_limit,
+                column=idx % cols_limit,
+                padx=1,
+                pady=1,
+                sticky=tk.NSEW,
+            )
+
+    def rebuild_byte_explorer(self):
         if not self.strings or self.selected_string_idx >= len(self.strings):
+            self.clear_byte_explorer()
             return
 
         item = self.strings[self.selected_string_idx]
@@ -2774,13 +3666,10 @@ class CapeYaraBuilderApp(tk.Tk):
         )
 
         if not is_bytes:
-            lbl = ttk.Label(
-                self.grid_frame,
-                text="Interactive Byte Explorer is only available for Byte/Hex Patterns.",
-                foreground=FG_SECONDARY,
-                font=("Segoe UI", 10, "italic"),
+            self.show_explorer_message(
+                "Interactive Byte Explorer is only available for Byte/Hex Patterns.",
+                FG_SECONDARY,
             )
-            lbl.pack(pady=20, padx=10)
             return
 
         current_val = item[1]
@@ -2790,12 +3679,7 @@ class CapeYaraBuilderApp(tk.Tk):
             self.parsed_tokens = tokens
             self.parsed_total_len = total_len
         except Exception as exc:
-            lbl = ttk.Label(
-                self.grid_frame,
-                text=f"Error parsing hex: {exc}",
-                foreground=ACCENT_ERROR,
-            )
-            lbl.pack()
+            self.show_explorer_message(f"Error parsing hex: {exc}", ACCENT_ERROR)
             return
 
         # Target currently active tab in notebook to find offsets
@@ -2850,8 +3734,14 @@ class CapeYaraBuilderApp(tk.Tk):
                             else:
                                 dump_offset_match = parsed_val
 
-        cols_limit = 16
-        r, c = 0, 0
+        # If the last sample scan matched this pattern, show what its wildcards
+        # actually resolved to instead of the pattern token.
+        match_bytes = None
+        scan_hits = self.match_data.get(item[0])
+        if scan_hits and len(scan_hits[0][1]) == total_len:
+            match_bytes = scan_hits[0][1]
+
+        specs = []
 
         for tok in tokens:
             size = tok["size"]
@@ -2860,6 +3750,11 @@ class CapeYaraBuilderApp(tk.Tk):
                 label_txt = tok["label"]
                 if size > 1:
                     label_txt = f"{tok['label']}[{i}]"
+
+                resolved = None
+                if match_bytes is not None and tok["is_wildcard"]:
+                    resolved = match_bytes[byte_offset]
+                    label_txt = f"{resolved:02X}"
 
                 # Color highlighting logic
                 is_target = (
@@ -2890,37 +3785,31 @@ class CapeYaraBuilderApp(tk.Tk):
                     cell_fg = "#ffffff"
                     active_bg = "#3b82f6"
                     active_fg = "#ffffff"
+                elif resolved is not None:
+                    cell_bg = "#78350f"  # Amber - wildcard resolved by a scan
+                    cell_fg = "#fde68a"
+                    active_bg = "#b45309"
+                    active_fg = "#ffffff"
 
-                cell_btn = tk.Button(
-                    self.grid_frame,
-                    text=label_txt,
-                    width=max(5, len(label_txt)),
-                    height=1,
-                    bg=cell_bg,
-                    fg=cell_fg,
-                    activebackground=active_bg,
-                    activeforeground=active_fg,
-                    relief="solid",
-                    bd=1,
-                    font=("Consolas", 8),
-                    padx=1,
-                    pady=0,
-                    command=lambda off=byte_offset: self.on_byte_click(off),
+                tip = (
+                    f"Byte Offset: {byte_offset}\n"
+                    f"End-relative (Offset from *): {byte_offset - total_len + 1}"
                 )
-                cell_btn.grid(row=r, column=c, padx=1, pady=1, sticky=tk.NSEW)
+                if resolved is not None:
+                    tip += f"\nPattern: {tok['label']}\nResolved by scan to: {resolved:02X}"
 
-                ToolTip(
-                    cell_btn,
-                    f"Byte Offset: {byte_offset}\nEnd-relative (Offset from *): {byte_offset - total_len + 1}",
+                specs.append(
+                    {
+                        "label": label_txt,
+                        "bg": cell_bg,
+                        "fg": cell_fg,
+                        "active_bg": active_bg,
+                        "active_fg": active_fg,
+                        "tip": tip,
+                    }
                 )
 
-                c += 1
-                if c >= cols_limit:
-                    c = 0
-                    r += 1
-
-        # Rebind mouse wheel to pick up new grid cell buttons
-        self.bind_mouse_wheel()
+        self.render_byte_cells(specs)
 
     # ---------------------------------------------------------------------------
     # Live Preview Generator (All Rules)
@@ -2948,6 +3837,8 @@ class CapeYaraBuilderApp(tk.Tk):
             or opts.get("exclude-apis", "").strip()
             or opts.get("include-apis", "").strip()
             or is_dumpsize_non_default
+            or any(opts.get(k, False) for k in EXTRA_BOOL_KEYS)
+            or any(opts.get(k, "").strip() for k in EXTRA_ENTRY_KEYS)
         )
 
         if (
@@ -3003,6 +3894,14 @@ class CapeYaraBuilderApp(tk.Tk):
         inc_apis = opts.get("include-apis", "").strip()
         if inc_apis:
             parts.append(f"include-apis={inc_apis}")
+
+        for key in EXTRA_BOOL_KEYS:
+            if opts.get(key, False):
+                parts.append(f"{key}=1")
+        for key in EXTRA_ENTRY_KEYS:
+            extra_val = opts.get(key, "").strip()
+            if extra_val:
+                parts.append(f"{key}={extra_val}")
 
         # Partition slots into standard (bp/br), syscall (sysbp), and softbp (bp)
         sysbp_targets = []
@@ -3063,6 +3962,13 @@ class CapeYaraBuilderApp(tk.Tk):
                     parts.append(f"action{i}={formatted_action}")
                 if hc:
                     parts.append(f"hc{i}={hc}")
+
+                if bp.get("bpva", False):
+                    parts.append(f"bpva{i}=1")
+                for opt_key in BP_INDEXED_ENTRY_KEYS:
+                    opt_val = bp.get(opt_key, "").strip()
+                    if opt_val:
+                        parts.append(f"{opt_key}{i}={opt_val}")
 
         # Combined syscall breakpoint output
         if sysbp_targets:
@@ -3228,12 +4134,24 @@ class CapeYaraBuilderApp(tk.Tk):
             )
 
         if yara is not None:
-            try:
-                yara.compile(source=self.preview_text.get("1.0", tk.END))
-            except yara.SyntaxError as e:
-                warnings.append(f"[!] YARA Syntax Error: {e}")
-            except Exception as e:
-                warnings.append(f"[!] YARA Compiler Error: {e}")
+            # Compiling is the most expensive check here, so only redo it when the
+            # document text has actually changed.
+            source = self.preview_text.get("1.0", tk.END)
+            if source != self._last_validated_source:
+                self._last_validated_source = source
+                self._last_compile_warnings = []
+                try:
+                    yara.compile(source=source)
+                except yara.SyntaxError as e:
+                    self._last_compile_warnings.append(f"[!] YARA Syntax Error: {e}")
+                except Exception as e:
+                    self._last_compile_warnings.append(f"[!] YARA Compiler Error: {e}")
+            warnings.extend(self._last_compile_warnings)
+
+        for dropped in rule.get("dropped_breakpoints", []):
+            warnings.append(
+                f"[!] Error: Imported breakpoint '{dropped}' was dropped - only 4 breakpoint slots exist."
+            )
 
         # Check 'clear' option across rules
         if self.selected_rule_idx == 0:
@@ -3337,6 +4255,21 @@ class CapeYaraBuilderApp(tk.Tk):
             if target.startswith("$") and target not in defined_strings:
                 warnings.append(
                     f"[!] Warning (bp{i} - {bp_type}): Target string '{target}' is not defined in the active strings list."
+                )
+
+            if bp_type == "br" and i > 1:
+                warnings.append(
+                    f"[!] Error (bp{i}): capemon only parses br0 and br1, so 'br{i}' will be silently ignored. Use a lower slot or type 'bp'."
+                )
+
+            if bp.get("bpva", False) and target.startswith("$"):
+                warnings.append(
+                    f"[!] Warning (bp{i}): bpva{i} treats the target as a virtual address, but '{target}' is a YARA string pattern."
+                )
+
+            if i == 0 and rule["global_options"].get("step-out", "").strip():
+                warnings.append(
+                    "[!] Warning: 'step-out' is set and breakpoint 0 is enabled - capemon writes step-out into bp0, so they will conflict."
                 )
 
             if bp_type != "sysbp":
@@ -3482,6 +4415,9 @@ class CapeYaraBuilderApp(tk.Tk):
         self.warning_text.config(state=tk.NORMAL)
         self.warning_text.delete("1.0", tk.END)
 
+        if self._session_notice:
+            self.warning_text.insert(tk.END, self._session_notice + "\n")
+
         if not any_bp_enabled:
             self.warning_text.insert(
                 tk.END,
@@ -3501,6 +4437,16 @@ class CapeYaraBuilderApp(tk.Tk):
     # ---------------------------------------------------------------------------
     # Clipboard & File Exporters
     # ---------------------------------------------------------------------------
+    def on_preview_key(self, event):
+        """The preview is regenerated from the rule state on every change, so typed
+        edits would silently vanish. Block them, but keep Ctrl combos (copy, and the
+        paste-to-import handler) and cursor navigation working."""
+        if event.state & 0x0004:
+            return None
+        if event.keysym in PREVIEW_NAV_KEYS:
+            return None
+        return "break"
+
     def on_preview_paste(self, event=None):
         try:
             pasted_text = self.clipboard_get()
@@ -3558,7 +4504,141 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         return "break"
 
+    def scan_sample(self):
+        """Run the current document against a file and report where it matched."""
+        try:
+            import yara
+        except ImportError:
+            messagebox.showerror(
+                "Scan Sample",
+                "yara-python is not installed, so rules cannot be scanned.",
+            )
+            return
+
+        path = filedialog.askopenfilename(
+            title="Select a sample to scan against this rule document",
+            filetypes=[
+                ("Executables", "*.exe;*.dll;*.sys;*.bin"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+
+        self.flush_updates()
+
+        try:
+            compiled = yara.compile(source=self.preview_text.get("1.0", tk.END))
+        except Exception as exc:
+            messagebox.showerror(
+                "Scan Sample", f"The rule document does not compile:\n\n{exc}"
+            )
+            return
+
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as exc:
+            messagebox.showerror("Scan Sample", f"Failed to read the sample:\n\n{exc}")
+            return
+
+        try:
+            matches = compiled.match(data=data)
+        except Exception as exc:
+            messagebox.showerror("Scan Sample", f"Scan failed:\n\n{exc}")
+            return
+
+        try:
+            pe = pe_utils.parse_pe(data)
+        except pe_utils.PeError:
+            pe = None
+
+        self.match_data = {}
+
+        lines = [f"Sample : {path}", f"Size   : {len(data)} bytes"]
+        if pe:
+            lines.append(
+                f"Arch   : {'x64' if pe.is_64bit else 'x86'}    "
+                f"ImageBase 0x{pe.image_base:X}    EntryPoint RVA 0x{pe.entry_point:X}"
+            )
+        else:
+            lines.append("Arch   : not a PE - offsets reported as file offsets only")
+        lines.append("")
+
+        if not matches:
+            lines.append(
+                "[-] The document compiled successfully but NO rule matched this sample."
+            )
+
+        for match in matches:
+            lines.append(f"[+] rule {match.rule} MATCHED")
+            if not match.strings:
+                lines.append("       (matched on condition alone - no string matches)")
+            for sm in match.strings:
+                for inst in sm.instances:
+                    off = inst.offset
+                    loc = f"file 0x{off:X}"
+                    if pe:
+                        rva = pe_utils.offset_to_rva(pe, off)
+                        if rva is not None:
+                            loc += f"  RVA 0x{rva:X}  VA 0x{pe.image_base + rva:X}"
+                        sec = pe_utils.section_for_offset(pe, off)
+                        if sec:
+                            loc += f"  [{sec.name}]"
+                    lines.append(
+                        f"       {sm.identifier} @ {loc}  ({inst.matched_length} bytes)"
+                    )
+                    self.match_data.setdefault(sm.identifier, []).append(
+                        (off, bytes(inst.matched_data))
+                    )
+            lines.append("")
+
+        if self.match_data:
+            lines.append(
+                "Wildcard bytes resolved by the first match of each pattern are now shown "
+                "in the Byte Offset Explorer."
+            )
+
+        self.show_scan_results("\n".join(lines))
+        self.rebuild_byte_explorer()
+
+    def show_scan_results(self, report):
+        dlg = tk.Toplevel(self)
+        dlg.title("Sample Scan Results")
+        dlg.geometry("820x480")
+        dlg.configure(bg=BG_MAIN)
+        dlg.transient(self)
+
+        text = tk.Text(
+            dlg,
+            bg=BG_INPUT,
+            fg=FG_PRIMARY,
+            insertbackground=FG_PRIMARY,
+            relief="solid",
+            bd=1,
+            font=FONT_CODE,
+            wrap=tk.NONE,
+        )
+        text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        text.tag_config("hit", foreground=ACCENT_GREEN)
+        text.tag_config("miss", foreground=ACCENT_ORANGE)
+
+        for line in report.splitlines():
+            tag = "hit" if line.startswith("[+]") else "miss" if line.startswith("[-]") else None
+            text.insert(tk.END, line + "\n", tag)
+        text.config(state=tk.DISABLED)
+
+        btns = ttk.Frame(dlg, padding=(10, 0, 10, 10))
+        btns.pack(fill=tk.X)
+        ttk.Button(
+            btns,
+            text="Copy Report",
+            command=lambda: (self.clipboard_clear(), self.clipboard_append(report)),
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side=tk.LEFT, padx=4)
+
     def copy_to_clipboard(self):
+        self.flush_updates()
         text = self.preview_text.get("1.0", tk.END)
         self.clipboard_clear()
         self.clipboard_append(text)
@@ -3568,6 +4648,7 @@ class CapeYaraBuilderApp(tk.Tk):
         )
 
     def save_to_file(self):
+        self.flush_updates()
         rule_content = self.preview_text.get("1.0", tk.END)
         file_path = filedialog.asksaveasfilename(
             defaultextension=".yar",
