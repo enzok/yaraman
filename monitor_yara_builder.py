@@ -444,12 +444,18 @@ def parse_yara_hex(hex_str: str):
     Parses a YARA hex pattern like { 4? 8D 05 [4] 4? 8D 0D }
     Returns: (list of tokens, total_length)
     """
+    import re
+
     s = hex_str.strip()
     if s.startswith("{"):
         s = s[1:]
     if s.endswith("}"):
         s = s[:-1]
     s = s.strip()
+
+    # YARA allows whitespace inside jumps, e.g. "[ 200 - 300 ]"; collapse it so
+    # the token survives the whitespace split below as a single "[200-300]".
+    s = re.sub(r"\[[^\]]*\]", lambda m: re.sub(r"\s+", "", m.group(0)), s)
 
     raw_tokens = [t for t in s.split() if t.strip()]
     tokens = []
@@ -3946,7 +3952,7 @@ class CapeYaraBuilderApp(tk.Tk):
         # field, so the gap note sits in the mnemonic column instead of spilling
         # across the byte cells.
         aligned_kinds = ("insn", "db", "gap")
-        cell_w = 3
+        cell_w = 4
         maxcols = max(
             (len(r["offsets"]) for r in rows if r["kind"] in aligned_kinds),
             default=1,
@@ -3970,7 +3976,7 @@ class CapeYaraBuilderApp(tk.Tk):
                     height=1,
                     relief="solid",
                     bd=1,
-                    font=("Consolas", 8),
+                    font=("Consolas", 9),
                     padx=1,
                     pady=0,
                 )
