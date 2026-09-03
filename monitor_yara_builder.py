@@ -9,10 +9,26 @@ import copy
 import json
 import os
 import time
+import warnings
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 import pe_utils
+
+try:
+    # capstone's __init__ imports the deprecated pkg_resources, which emits a
+    # UserWarning on newer setuptools; silence it only for this import.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        import capstone as _capstone
+        from capstone import x86 as _cs_x86
+
+    _CAPSTONE_OK = True
+except Exception:
+    _capstone = None
+    _cs_x86 = None
+    _CAPSTONE_OK = False
+
 from yarg_engine import (
     IdaUnavailable,
     YargOptions,
@@ -36,6 +52,16 @@ ACCENT_ERROR = "#ff3b30"
 FONT_UI = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 FONT_CODE = ("Consolas", 10)
+
+# Syntax colours for the byte-explorer disassembly listing.
+DISASM_TAG_COLORS = {
+    "verb": "#ffffff",       # mnemonic
+    "reg": "#2dd4bf",        # registers (blue-green)
+    "offset": ACCENT_RED,    # memory displacement / offset numbers
+    "arg": ACCENT_ORANGE,    # immediate arguments
+    "dest": "#ffd60a",       # call/jmp destinations (yellow)
+    "neutral": FG_SECONDARY, # punctuation and size hints
+}
 
 # Registers list for action parameters
 REGISTERS = [
@@ -176,6 +202,12 @@ EXTRA_OPTION_GROUPS = [
                 "Log Vectored Exceptions (log-vexcept):",
                 "Log vectored exception handler activity. Numeric.",
             ),
+            (
+                "entry",
+                "no-logs",
+                "No Logs (no-logs):",
+                "Suppress behaviour logging. Numeric.",
+            ),
             ("bool", "loopskip", "loopskip (Skip trace loops)", "Skip repeated loops during instruction tracing."),
             ("bool", "branch-trace", "branch-trace (Hardware branch trace)", "Enable branch tracing."),
             ("bool", "break-on-jit", "break-on-jit (Break on .NET JIT)", "Break on JIT-compiled .NET native code."),
@@ -208,6 +240,12 @@ EXTRA_OPTION_GROUPS = [
                 "base-on-api",
                 "Base on API (base-on-api):",
                 "Colon-separated APIs; sets the breakpoint base address from them.",
+            ),
+            (
+                "entry",
+                "typestring",
+                "Type String (typestring):",
+                "Label recorded against dumped payloads. Single global instance.",
             ),
             ("bool", "injection", "injection (Capture injected payloads)", "Capture payloads injected between processes."),
             (
@@ -257,7 +295,7 @@ EXTRA_ENTRY_KEYS = [
 OPTION_ALIASES = {"log-bps": "log-breakpoints", "imprec": "import-reconstruction"}
 
 # Slot-indexed options stored per breakpoint alongside 'hc'
-BP_INDEXED_ENTRY_KEYS = ("count", "dumptype", "typestring", "instr")
+BP_INDEXED_ENTRY_KEYS = ("count", "dumptype", "instr")
 
 
 def default_global_options():
@@ -298,7 +336,6 @@ def default_breakpoints():
             "bpva": False,
             "count": "",
             "dumptype": "",
-            "typestring": "",
             "instr": "",
         }
         for _ in range(4)
@@ -421,11 +458,15 @@ def parse_yara_hex(hex_str: str):
     for rt in raw_tokens:
         size = 1
         is_wildcard = False
+        # A range jump like [3-5] is genuinely variable-length; a fixed [3] is
+        # exactly N unknown bytes and can be disassembled inline as wildcards.
+        variable = False
 
         if rt.startswith("[") and rt.endswith("]"):
             val = rt[1:-1]
             is_wildcard = True
             if "-" in val:
+                variable = True
                 try:
                     _, high = map(int, val.split("-"))
                     size = high
@@ -454,11 +495,255 @@ def parse_yara_hex(hex_str: str):
                 "start_offset": current_offset,
                 "end_offset": current_offset + size - 1,
                 "is_wildcard": is_wildcard,
+                "variable": variable,
             }
         )
         current_offset += size
 
     return tokens, current_offset
+
+
+def _token_fill_bytes(tok):
+    """Best-effort concrete bytes for a token, used only to feed the disassembler.
+
+    Wildcard nibbles keep the known half; unknown nibbles/alternatives become 0
+    (or the first alternative). Gap bytes ([N] / [m-n]) return zero-fill.
+    """
+    rt = tok["label"]
+    size = tok["size"]
+    if tok["is_wildcard"]:
+        if rt.startswith("(") and rt.endswith(")"):
+            first = rt[1:-1].split("|")[0].strip()
+            try:
+                return bytes([int(first, 16)])
+            except ValueError:
+                return b"\x00"
+        if rt.startswith("["):
+            return b"\x00" * size
+        hi, lo = (rt + "?")[0], (rt + "?")[1]
+        val = 0
+        if hi != "?":
+            val |= int(hi, 16) << 4
+        if lo != "?":
+            val |= int(lo, 16)
+        return bytes([val])
+    clean = rt.replace(" ", "")
+    try:
+        return bytes.fromhex(clean)
+    except ValueError:
+        return b"\x00" * size
+
+
+def _build_disasm_buffer(tokens, total_len, match_bytes):
+    if match_bytes is not None:
+        return bytes(match_bytes[:total_len])
+    buf = bytearray(total_len)
+    for tok in tokens:
+        fill = _token_fill_bytes(tok)
+        start = tok["start_offset"]
+        for i in range(tok["size"]):
+            buf[start + i] = fill[i] if i < len(fill) else 0
+    return bytes(buf)
+
+
+def _mask_mem_disp(piece):
+    """Replace the displacement inside a single memory operand with '??'."""
+    import re
+
+    if re.search(r"[+-] 0x[0-9a-f]+", piece):
+        return re.sub(r"[+-] 0x[0-9a-f]+", "+ ??", piece)
+    if re.search(r"\[0x[0-9a-f]+\]", piece):
+        return re.sub(r"0x[0-9a-f]+", "??", piece)
+    # Displacement was zero (not printed) - inject a placeholder before the ']'.
+    return piece.replace("]", " + ??]", 1) if "]" in piece else piece
+
+
+def _mask_op_str(insn, wildcard_set):
+    """Replace wildcarded immediate/displacement operands with '??'.
+
+    Filler bytes make wildcarded operands decode to arbitrary values, so mask
+    them by operand structure rather than trusting the printed literal.
+    """
+    op_str = insn.op_str
+    enc = insn.encoding
+    addr = insn.address
+
+    def range_wild(off, sz):
+        return sz > 0 and any((addr + off + k) in wildcard_set for k in range(sz))
+
+    imm_wild = range_wild(enc.imm_offset, enc.imm_size)
+    disp_wild = range_wild(enc.disp_offset, enc.disp_size)
+    if not imm_wild and not disp_wild:
+        return op_str
+
+    pieces = op_str.split(", ") if op_str else []
+    ops = insn.operands
+    if len(pieces) != len(ops):
+        return op_str  # implicit operands - leave untouched rather than corrupt
+
+    for i, op in enumerate(ops):
+        if op.type == _cs_x86.X86_OP_IMM and imm_wild:
+            pieces[i] = "??"
+        elif op.type == _cs_x86.X86_OP_MEM and disp_wild:
+            pieces[i] = _mask_mem_disp(pieces[i])
+    return ", ".join(pieces)
+
+
+# Size directives / hints in op_str that are not registers.
+_DISASM_KEYWORDS = {
+    "ptr", "byte", "word", "dword", "qword", "tbyte", "fword",
+    "xmmword", "ymmword", "zmmword", "short", "near", "far",
+}
+
+
+def _colorize_disasm(mnemonic, op_str):
+    """Split an instruction into (text, tag) segments for coloured rendering.
+
+    Tags: verb, reg, offset (memory displacement), arg (immediate), dest
+    (branch target), neutral (punctuation / size hints).
+    """
+    import re
+
+    segments = [(mnemonic, "verb")]
+    if not op_str:
+        return segments
+    segments.append((" ", "neutral"))
+
+    branch = mnemonic == "call" or mnemonic.startswith("j") or mnemonic.startswith("loop")
+    depth = 0
+    token_re = re.compile(r"0x[0-9a-fA-F]+|\?\?|[A-Za-z_][A-Za-z0-9_]*|\d+|.")
+
+    for tok in token_re.findall(op_str):
+        if tok == "[":
+            depth += 1
+            segments.append((tok, "neutral"))
+        elif tok == "]":
+            depth = max(0, depth - 1)
+            segments.append((tok, "neutral"))
+        elif tok == "??" or tok.startswith("0x") or tok.isdigit():
+            if depth > 0:
+                tag = "offset"
+            elif branch:
+                tag = "dest"
+            else:
+                tag = "arg"
+            segments.append((tok, tag))
+        elif tok[0].isalpha() or tok[0] == "_":
+            segments.append((tok, "neutral" if tok.lower() in _DISASM_KEYWORDS else "reg"))
+        else:
+            segments.append((tok, "neutral"))
+    return segments
+
+
+def _fmt_end_gutter(addr, total_len):
+    """End-relative address (offset from match end) as shown in the gutter."""
+    d = addr - total_len + 1
+    return f"*+{d}" if d >= 0 else f"*{d}"
+
+
+def disassemble_pattern(tokens, total_len, match_bytes, x64):
+    """Turn parsed hex tokens into explorer rows.
+
+    Returns a list of rows, each: {kind, gutter, scheme, offsets, segments}.
+    - kind: 'insn', 'db' (undecodable bytes) or 'gap' (variable [m-n] jump).
+    - gutter: the address label ('' for gaps).
+    - scheme: 'start' before any variable gap, 'end' after one, None for gaps -
+      the stable coordinate for binding a byte's offset (see on_byte_click).
+    - segments: list of (text, tag) pairs for coloured rendering.
+    A variable [m-n] gap makes every following byte's absolute offset unknown,
+    so those rows switch to end-relative addressing (offset from the match end),
+    which is invariant to the gap length.
+    Returns None if capstone is unavailable.
+    """
+    if not _CAPSTONE_OK:
+        return None
+
+    wildcard_set = set()
+    for tok in tokens:
+        if tok["is_wildcard"]:
+            wildcard_set.update(
+                range(tok["start_offset"], tok["start_offset"] + tok["size"])
+            )
+    buf = _build_disasm_buffer(tokens, total_len, match_bytes)
+
+    # Segment the buffer, breaking only at variable-length ([m-n]) gaps whose
+    # byte count is unknown. Fixed [N] gaps are exactly N wildcard bytes and stay
+    # inline so instructions spanning them (e.g. E8 [3] 00 -> call ??) decode.
+    segments = []  # (start, end, is_gap, gap_label)
+    if match_bytes is not None:
+        segments.append((0, total_len, False, None))
+    else:
+        run_start = None
+        for tok in tokens:
+            if tok.get("variable"):
+                if run_start is not None:
+                    segments.append((run_start, tok["start_offset"], False, None))
+                    run_start = None
+                segments.append(
+                    (
+                        tok["start_offset"],
+                        tok["start_offset"] + tok["size"],
+                        True,
+                        tok["label"],
+                    )
+                )
+            elif run_start is None:
+                run_start = tok["start_offset"]
+        if run_start is not None:
+            segments.append((run_start, total_len, False, None))
+
+    mode = _capstone.CS_MODE_64 if x64 else _capstone.CS_MODE_32
+    md = _capstone.Cs(_capstone.CS_ARCH_X86, mode)
+    md.detail = True
+
+    def gutter_for(addr, post_gap):
+        return _fmt_end_gutter(addr, total_len) if post_gap else f"{addr:04X}"
+
+    rows = []
+    post_gap = False
+    for start, end, is_gap, gap_label in segments:
+        if is_gap:
+            rows.append(
+                {
+                    "kind": "gap",
+                    "gutter": "",
+                    "scheme": None,
+                    "offsets": [],
+                    "segments": [(f"{gap_label}  variable gap", "neutral")],
+                }
+            )
+            post_gap = True
+            continue
+
+        scheme = "end" if post_gap else "start"
+        consumed = start
+        for insn in md.disasm(buf[start:end], start):
+            offs = list(range(insn.address, insn.address + insn.size))
+            rows.append(
+                {
+                    "kind": "insn",
+                    "gutter": gutter_for(insn.address, post_gap),
+                    "scheme": scheme,
+                    "offsets": offs,
+                    "segments": _colorize_disasm(
+                        insn.mnemonic, _mask_op_str(insn, wildcard_set)
+                    ),
+                }
+            )
+            consumed = insn.address + insn.size
+
+        if consumed < end:
+            rows.append(
+                {
+                    "kind": "db",
+                    "gutter": gutter_for(consumed, post_gap),
+                    "scheme": scheme,
+                    "offsets": list(range(consumed, end)),
+                    "segments": [("db (undecodable)", "neutral")],
+                }
+            )
+
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -590,7 +875,7 @@ def parse_cape_options(opts_str: str, rule: dict):
                 rule["global_options"][key] = val
             else:
                 m = re.match(
-                    r"^(bp|br|action|hc|bpva|count|dumptype|typestring|instruction|instr)(\d)$",
+                    r"^(bp|br|action|hc|bpva|count|dumptype|instruction|instr)(\d)$",
                     key,
                 )
                 if m:
@@ -922,9 +1207,12 @@ class CapeYaraBuilderApp(tk.Tk):
         self._last_validated_source = None
         self._last_compile_warnings = []
 
-        # Byte Explorer cells are reused across refreshes: [(Button, ToolTip), ...]
-        self._explorer_cells = []
+        # Byte Explorer widgets are reused across refreshes.
+        self._explorer_rows = []
         self._explorer_message = None
+        self.explorer_x64 = tk.BooleanVar(value=True)
+        # Per-offset stable coordinate ('start'/'end') around variable gaps.
+        self._explorer_schemes = {}
 
         # Undo/redo stacks of full-state snapshots. Must exist before build_ui,
         # since building the first rule already triggers a refresh.
@@ -1713,7 +2001,6 @@ class CapeYaraBuilderApp(tk.Tk):
             bpva_var = tk.BooleanVar(value=False)
             count_var = tk.StringVar(value="")
             dumptype_var = tk.StringVar(value="")
-            typestring_var = tk.StringVar(value="")
             instr_var = tk.StringVar(value="")
 
             # Row 0: Enable Breakpoint
@@ -1903,12 +2190,6 @@ class CapeYaraBuilderApp(tk.Tk):
             )
             add_adv_entry(
                 3,
-                f"Type String (typestring{i}):",
-                typestring_var,
-                "Label recorded against payloads dumped by this breakpoint.",
-            )
-            add_adv_entry(
-                4,
                 f"Instruction (instr{i}):",
                 instr_var,
                 "Break when this instruction is stepped over (e.g. 'rdtsc').",
@@ -1927,7 +2208,6 @@ class CapeYaraBuilderApp(tk.Tk):
                     "bpva": bpva_var,
                     "count": count_var,
                     "dumptype": dumptype_var,
-                    "typestring": typestring_var,
                     "instr": instr_var,
                     "target_combo": target_combo,
                     "param_frame": param_frame,
@@ -2008,9 +2288,21 @@ class CapeYaraBuilderApp(tk.Tk):
             "After 'Scan Sample...', wildcard cells show the byte the sample actually had there.",
         )
 
+        arch_chk = ttk.Checkbutton(
+            ctrl_frame,
+            text="x64",
+            variable=self.explorer_x64,
+            command=self.rebuild_byte_explorer,
+        )
+        arch_chk.pack(side=tk.RIGHT, padx=5)
+        ToolTip(
+            arch_chk,
+            "Disassemble as x64 (checked) or x86/32-bit (unchecked).",
+        )
+
         instructions = ttk.Label(
             frame,
-            text="Click any byte below to bind its offset directly to your active breakpoint target (or to the Dump parameter field if focused):",
+            text="Bytes are disassembled to x86/x64; wildcards stay as placeholders. Click any byte to bind its offset to the active breakpoint target (or the focused Dump parameter):",
             foreground=FG_SECONDARY,
             font=("Segoe UI", 9),
         )
@@ -2021,7 +2313,7 @@ class CapeYaraBuilderApp(tk.Tk):
             bg=BG_INPUT,
             highlightthickness=1,
             highlightbackground=BG_CARD,
-            height=75,
+            height=180,
         )
         grid_scroll = ttk.Scrollbar(
             frame, orient="vertical", command=self.canvas_grid.yview
@@ -3563,8 +3855,11 @@ class CapeYaraBuilderApp(tk.Tk):
             ):
                 is_param_focused = True
 
+        # A variable gap forces the stable coordinate for this byte; elsewhere the
+        # user's start/end toggle is honoured.
+        mode = self._explorer_schemes.get(offset) or cfg["offset_type"].get()
+
         if cfg["action"].get() == "dump" and is_param_focused:
-            mode = cfg["offset_type"].get()
             if mode == "start":
                 param_val = f"{selected_str_name}+{offset}"
             else:
@@ -3574,7 +3869,9 @@ class CapeYaraBuilderApp(tk.Tk):
             cfg["action_param"].set(param_val)
         else:
             cfg["target"].set(selected_str_name)
-            mode = cfg["offset_type"].get()
+            # Keep the type toggle in sync with the coordinate actually emitted,
+            # otherwise a gap-forced end offset would be written as start-relative.
+            cfg["offset_type"].set(mode)
             if mode == "start":
                 cfg["offset"].set(str(offset))
             else:
@@ -3590,7 +3887,7 @@ class CapeYaraBuilderApp(tk.Tk):
     def clear_byte_explorer(self):
         for w in self.grid_frame.winfo_children():
             w.destroy()
-        self._explorer_cells = []
+        self._explorer_rows = []
         self._explorer_message = None
 
     def show_explorer_message(self, text, colour):
@@ -3603,55 +3900,122 @@ class CapeYaraBuilderApp(tk.Tk):
         )
         self._explorer_message.pack(pady=20, padx=10)
 
-    def render_byte_cells(self, specs):
-        """Reuse the existing cell buttons instead of destroying and recreating them.
+    def render_explorer_rows(self, rows, specs_by_off):
+        """Render the disassembly listing, reusing row frames and byte buttons.
 
-        Cell k always represents byte offset k, so only the label, colours and
-        tooltip text ever change - and recreating hundreds of Buttons with fresh
-        ToolTips was the dominant cost of every refresh.
+        Each row is one instruction (or a gap / undecodable run): an address
+        gutter, the instruction's bytes as clickable cells, then the mnemonic.
+        Widgets are pooled because recreating them on every refresh was costly.
         """
         if self._explorer_message is not None:
             self._explorer_message.destroy()
             self._explorer_message = None
 
-        cells = self._explorer_cells
+        pool = self._explorer_rows
 
-        while len(cells) > len(specs):
-            cells.pop()[0].destroy()
+        while len(pool) > len(rows):
+            pool.pop()["frame"].destroy()
 
-        while len(cells) < len(specs):
-            idx = len(cells)
-            btn = tk.Button(
-                self.grid_frame,
+        while len(pool) < len(rows):
+            rf = tk.Frame(self.grid_frame, bg=BG_INPUT)
+            rf.bind("<MouseWheel>", self.on_main_mouse_wheel)
+            gutter = tk.Label(
+                rf, bg=BG_INPUT, fg=FG_SECONDARY, font=("Consolas", 8), width=5, anchor="e"
+            )
+            disasm = tk.Text(
+                rf,
                 height=1,
-                relief="solid",
-                bd=1,
-                font=("Consolas", 8),
-                padx=1,
+                bd=0,
+                highlightthickness=0,
+                bg=BG_INPUT,
+                font=("Consolas", 9),
+                wrap="none",
+                padx=0,
                 pady=0,
-                command=lambda off=idx: self.on_byte_click(off),
+                cursor="arrow",
+                takefocus=0,
             )
-            btn.bind("<MouseWheel>", self.on_main_mouse_wheel)
-            cells.append((btn, ToolTip(btn, "")))
+            for tag, color in DISASM_TAG_COLORS.items():
+                disasm.tag_configure(tag, foreground=color)
+            disasm.bind("<MouseWheel>", self.on_main_mouse_wheel)
+            pool.append({"frame": rf, "gutter": gutter, "cells": [], "disasm": disasm})
 
-        cols_limit = 16
-        for idx, (spec, (btn, tip)) in enumerate(zip(specs, cells)):
-            btn.configure(
-                text=spec["label"],
-                width=max(5, len(spec["label"])),
-                bg=spec["bg"],
-                fg=spec["fg"],
-                activebackground=spec["active_bg"],
-                activeforeground=spec["active_fg"],
-            )
-            tip.text = spec["tip"]
-            btn.grid(
-                row=idx // cols_limit,
-                column=idx % cols_limit,
-                padx=1,
-                pady=1,
-                sticky=tk.NSEW,
-            )
+        # Instruction ('insn'/'db') rows are padded to a common column count with
+        # blank, uniform-width cells so every mnemonic starts at the same x.
+        # 'gap' rows are aligned too: with no offsets they render as a blank byte
+        # field, so the gap note sits in the mnemonic column instead of spilling
+        # across the byte cells.
+        aligned_kinds = ("insn", "db", "gap")
+        cell_w = 3
+        maxcols = max(
+            (len(r["offsets"]) for r in rows if r["kind"] in aligned_kinds),
+            default=1,
+        )
+
+        for ridx, (row, bundle) in enumerate(zip(rows, pool)):
+            bundle["frame"].grid(row=ridx, column=0, sticky="w", pady=1)
+            bundle["gutter"].configure(text=row["gutter"])
+            bundle["gutter"].grid(row=0, column=0, padx=(2, 6))
+
+            offs = row["offsets"]
+            aligned = row["kind"] in aligned_kinds
+            ncols = maxcols if aligned else len(offs)
+
+            cells = bundle["cells"]
+            while len(cells) > ncols:
+                cells.pop()[0].destroy()
+            while len(cells) < ncols:
+                btn = tk.Button(
+                    bundle["frame"],
+                    height=1,
+                    relief="solid",
+                    bd=1,
+                    font=("Consolas", 8),
+                    padx=1,
+                    pady=0,
+                )
+                btn.bind("<MouseWheel>", self.on_main_mouse_wheel)
+                cells.append((btn, ToolTip(btn, "")))
+
+            for cidx in range(ncols):
+                btn, tip = cells[cidx]
+                if cidx < len(offs):
+                    off = offs[cidx]
+                    spec = specs_by_off[off]
+                    btn.configure(
+                        text=spec["label"],
+                        width=cell_w,
+                        relief="solid",
+                        state="normal",
+                        bg=spec["bg"],
+                        fg=spec["fg"],
+                        activebackground=spec["active_bg"],
+                        activeforeground=spec["active_fg"],
+                        command=lambda o=off: self.on_byte_click(o),
+                    )
+                    tip.text = spec["tip"]
+                else:
+                    # Padding cell keeps the mnemonic column aligned.
+                    btn.configure(
+                        text="",
+                        width=cell_w,
+                        relief="flat",
+                        state="disabled",
+                        bg=BG_INPUT,
+                        command="",
+                    )
+                    tip.text = ""
+                btn.grid(row=0, column=1 + cidx, padx=1)
+
+            disasm = bundle["disasm"]
+            disasm.configure(state="normal")
+            disasm.delete("1.0", "end")
+            width = 0
+            for text, tag in row["segments"]:
+                disasm.insert("end", text, tag)
+                width += len(text)
+            disasm.configure(width=max(1, width), state="disabled")
+            disasm.grid(row=0, column=1 + ncols, padx=(10, 4))
 
     def rebuild_byte_explorer(self):
         if not self.strings or self.selected_string_idx >= len(self.strings):
@@ -3741,7 +4105,7 @@ class CapeYaraBuilderApp(tk.Tk):
         if scan_hits and len(scan_hits[0][1]) == total_len:
             match_bytes = scan_hits[0][1]
 
-        specs = []
+        specs_by_off = {}
 
         for tok in tokens:
             size = tok["size"]
@@ -3749,7 +4113,9 @@ class CapeYaraBuilderApp(tk.Tk):
                 byte_offset = tok["start_offset"] + i
                 label_txt = tok["label"]
                 if size > 1:
-                    label_txt = f"{tok['label']}[{i}]"
+                    # Gap bytes are unknown placeholders; concrete multi-byte
+                    # tokens keep their per-byte hex.
+                    label_txt = "??" if tok["is_wildcard"] else f"{tok['label']}[{i}]"
 
                 resolved = None
                 if match_bytes is not None and tok["is_wildcard"]:
@@ -3798,18 +4164,54 @@ class CapeYaraBuilderApp(tk.Tk):
                 if resolved is not None:
                     tip += f"\nPattern: {tok['label']}\nResolved by scan to: {resolved:02X}"
 
-                specs.append(
-                    {
-                        "label": label_txt,
-                        "bg": cell_bg,
-                        "fg": cell_fg,
-                        "active_bg": active_bg,
-                        "active_fg": active_fg,
-                        "tip": tip,
-                    }
+                specs_by_off[byte_offset] = {
+                    "label": label_txt,
+                    "bg": cell_bg,
+                    "fg": cell_fg,
+                    "active_bg": active_bg,
+                    "active_fg": active_fg,
+                    "tip": tip,
+                }
+
+        rows = disassemble_pattern(
+            tokens, total_len, match_bytes, self.explorer_x64.get()
+        )
+        if rows is None:
+            self.show_explorer_message(
+                "Assembly view requires the 'capstone' package (pip install capstone).",
+                ACCENT_ERROR,
+            )
+            return
+
+        # Around a variable gap the byte's stable coordinate is fixed by its row:
+        # 'start' before the gap, 'end' after. Clicks use it instead of the toggle.
+        # Without a gap both coordinates are valid, so leave the toggle in charge.
+        has_gap = any(row["kind"] == "gap" for row in rows)
+        self._explorer_schemes = (
+            {
+                off: row["scheme"]
+                for row in rows
+                if row.get("scheme")
+                for off in row["offsets"]
+            }
+            if has_gap
+            else {}
+        )
+        for off, sch in self._explorer_schemes.items():
+            if off not in specs_by_off:
+                continue
+            if sch == "start":
+                specs_by_off[off]["tip"] += (
+                    "\nBinds start-relative ($+off); a variable gap follows, so "
+                    "end-relative is unstable here."
+                )
+            else:
+                specs_by_off[off]["tip"] += (
+                    "\nBinds end-relative ($*); a variable gap precedes, so the "
+                    "absolute offset above is only an upper bound."
                 )
 
-        self.render_byte_cells(specs)
+        self.render_explorer_rows(rows, specs_by_off)
 
     # ---------------------------------------------------------------------------
     # Live Preview Generator (All Rules)
